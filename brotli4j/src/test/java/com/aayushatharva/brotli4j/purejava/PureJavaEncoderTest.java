@@ -96,6 +96,15 @@ class PureJavaEncoderTest {
             unicode.append("Ærlig talt, ørret på ålen — ").append("日本語のテキスト ").append(i % 13).append('\n');
         }
         inputs.add(unicode.toString().getBytes(StandardCharsets.UTF_8));
+
+        // Words from the static dictionary, with capitals, spaces and punctuation.
+        StringBuilder words = new StringBuilder();
+        String[] vocabulary = {"the ", "The ", "Information", "time", "Time.", "people, ", " and ", "World\n",
+                "\"Home\"", "<a href=\"", "Software ", "of the ", "zxqv", "Développement "};
+        for (int i = 0; i < 3000; i++) {
+            words.append(vocabulary[random.nextInt(vocabulary.length)]);
+        }
+        inputs.add(words.toString().getBytes(StandardCharsets.UTF_8));
         return inputs;
     }
 
@@ -177,6 +186,19 @@ class PureJavaEncoderTest {
         assertTrue(compressed.length < sampleText.length / 3,
                 "compressed " + compressed.length + " of " + sampleText.length
                         + " (native: " + nativeCompressed.length + ")");
+    }
+
+    @Test
+    void usesStaticDictionary() throws IOException {
+        // Short text without repeats: only the static dictionary can compress it much.
+        byte[] text = ("The International Conference on Information Technology took place in "
+                + "Washington. Participants discussed security, management and development of "
+                + "software, and presented results about performance.").getBytes(StandardCharsets.US_ASCII);
+        byte[] withDictionary = PureJavaEncoder.compress(text, 5, 22);
+        byte[] withoutDictionary = PureJavaEncoder.compress(text, 3, 22);
+        assertDecodes(text, withDictionary, "dictionary text");
+        assertTrue(withDictionary.length < withoutDictionary.length * 3 / 4,
+                withDictionary.length + " bytes with dictionary, " + withoutDictionary.length + " without");
     }
 
     @Test

@@ -28,7 +28,8 @@ import java.io.OutputStream;
  * native library and works on any platform that runs Java 8 or later. It is
  * slower than the native decoder, so prefer
  * {@link com.aayushatharva.brotli4j.decoder.Decoder} where native libraries are
- * available.
+ * available. For an {@link InputStream} that decompresses, see
+ * {@link PureJavaBrotliInputStream}.
  *
  * <p>Large-window brotli streams (RFC 9841) are rejected unless
  * {@code largeWindow} is {@code true}. Such streams may use a window of up to

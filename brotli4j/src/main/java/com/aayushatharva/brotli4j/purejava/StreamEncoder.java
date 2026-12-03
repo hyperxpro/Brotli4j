@@ -25,7 +25,8 @@ import java.util.Arrays;
 /**
  * A simple brotli encoder: LZ77 with hash chains, literal context modeling
  * (from quality 4), and otherwise one prefix code per category for each
- * meta-block (no block splitting or static dictionary references).
+ * meta-block (no block splitting). From quality 4, it also uses static
+ * dictionary references for common transforms.
  * Incompressible meta-blocks are stored uncompressed.
  */
 final class StreamEncoder {
@@ -51,6 +52,8 @@ final class StreamEncoder {
     private static final int SCORE_PER_BYTE = 135;
     private static final int DISTANCE_BIT_PENALTY = 30;
     private static final int LAZY_COST = 175;
+    /** Extra cost of a dictionary reference over a backward reference of the same length and distance. */
+    private static final int DICTIONARY_PENALTY = 100;
 
     private final int windowBits;
     private final int maxBackwardDistance;
@@ -63,6 +66,8 @@ final class StreamEncoder {
     private final int maxLiteralClusters;
     /** After {@code 1 << skipShift} positions without a match, the search starts skipping positions. */
     private final int skipShift;
+    /** Finds static dictionary references; {@code null} if not used. */
+    private final DictionaryMatcher dictionary;
 
     /** Input data; {@code buffer[i]} is at stream position {@code base + i}. */
     private byte[] buffer;
@@ -77,15 +82,21 @@ final class StreamEncoder {
     private final int[] distRb = {16, 15, 11, 4};
     private int distRbIdx;
 
-    // Result of findMatch.
+    // Result of findMatch. For a static dictionary reference, matchLength is the
+    // length of the output and matchCopyLength the length of the dictionary word.
     private int matchLength;
+    private int matchCopyLength;
     private int matchDistance;
     private int matchScore;
+    private boolean matchIsDictionary;
 
     // Commands of the current meta-block.
     private int numCommands;
     private int[] commandInsert = new int[1024];
+    /** Copy length as coded: the word length for dictionary references. */
     private int[] commandCopy = new int[1024];
+    /** Number of bytes the copy produces. */
+    private int[] commandOutput = new int[1024];
     private int[] commandDistanceCode = new int[1024];
     private int[] commandDistance = new int[1024];
 
@@ -101,6 +112,7 @@ final class StreamEncoder {
         this.contextModeling = quality >= 4;
         this.maxLiteralClusters = quality >= 9 ? 32 : 16;
         this.skipShift = quality <= 4 ? 6 : quality <= 9 ? 7 : 8;
+        this.dictionary = quality >= 4 ? DictionaryMatcher.create() : null;
         int prevSize = Math.min(1 << windowBits, MAX_PREV_SIZE);
         if (expectedInputSize >= 0) {
             prevSize = Math.min(prevSize, Math.max(1 << 10, Integer.highestOneBit(Math.max(1, expectedInputSize)) << 1));
@@ -321,6 +333,7 @@ final class StreamEncoder {
     private void findMatch(int i, int end) {
         matchLength = 0;
         matchScore = 0;
+        matchIsDictionary = false;
         int maxLength = end - i;
         if (maxLength < MIN_MATCH) {
             return;
@@ -383,6 +396,20 @@ final class StreamEncoder {
             }
             candidate = next;
         }
+        matchCopyLength = matchLength;
+
+        if (dictionary != null && dictionary.find(buffer, i, end, Math.max(MIN_MATCH, matchLength + 1))) {
+            int d = maxDistance + 1 + dictionary.address;
+            int score = SCORE_PER_BYTE * dictionary.outputLength - DISTANCE_BIT_PENALTY * log2Floor(d)
+                    - DICTIONARY_PENALTY;
+            if (score > matchScore) {
+                matchScore = score;
+                matchLength = dictionary.outputLength;
+                matchCopyLength = dictionary.copyLength;
+                matchDistance = d;
+                matchIsDictionary = true;
+            }
+        }
     }
 
     private int matchLength(int a, int b, int max) {
@@ -413,8 +440,10 @@ final class StreamEncoder {
             }
             misses = 0;
             int length = matchLength;
+            int copyLength = matchCopyLength;
             int distance = matchDistance;
             int score = matchScore;
+            boolean isDictionary = matchIsDictionary;
             while (lazy && length < niceLength && i + 1 < end) {
                 hashUpTo(i + 1, end);
                 findMatch(i + 1, end);
@@ -423,10 +452,12 @@ final class StreamEncoder {
                 }
                 i++;
                 length = matchLength;
+                copyLength = matchCopyLength;
                 distance = matchDistance;
                 score = matchScore;
+                isDictionary = matchIsDictionary;
             }
-            addCommand(i - literalStart, length, distance);
+            addCommand(i - literalStart, length, copyLength, distance, isDictionary);
             i += length;
             literalStart = i;
             if (!hashInsideMatches) {
@@ -434,21 +465,28 @@ final class StreamEncoder {
             }
         }
         if (literalStart < end) {
-            addCommand(end - literalStart, 0, 0);
+            addCommand(end - literalStart, 0, 0, 0, false);
         }
     }
 
-    /** Records a command; a copy length of 0 marks the final insert-only command. */
-    private void addCommand(int insertLength, int copyLength, int distance) {
+    /**
+     * Records a command; a copy length of 0 marks the final insert-only
+     * command. A static dictionary reference always has an explicit distance,
+     * and is not added to the recent distances.
+     */
+    private void addCommand(int insertLength, int outputLength, int copyLength, int distance, boolean isDictionary) {
         if (numCommands == commandInsert.length) {
             int size = numCommands * 2;
             commandInsert = Arrays.copyOf(commandInsert, size);
             commandCopy = Arrays.copyOf(commandCopy, size);
+            commandOutput = Arrays.copyOf(commandOutput, size);
             commandDistanceCode = Arrays.copyOf(commandDistanceCode, size);
             commandDistance = Arrays.copyOf(commandDistance, size);
         }
         int distanceCode = -1;
-        if (copyLength > 0) {
+        if (isDictionary) {
+            distanceCode = 16;
+        } else if (copyLength > 0) {
             distanceCode = shortDistanceCode(distance);
             if (distanceCode != 0) {
                 distRb[distRbIdx & 3] = distance;
@@ -457,6 +495,7 @@ final class StreamEncoder {
         }
         commandInsert[numCommands] = insertLength;
         commandCopy[numCommands] = copyLength;
+        commandOutput[numCommands] = outputLength;
         commandDistanceCode[numCommands] = distanceCode;
         commandDistance[numCommands] = distance;
         numCommands++;
@@ -572,7 +611,7 @@ final class StreamEncoder {
                 distanceCode.writeSymbol(writer, distanceSymbol[k]);
                 writer.writeBits(distanceExtraBits[k], distanceExtra[k]);
             }
-            position += commandCopy[k];
+            position += commandOutput[k];
         }
     }
 
@@ -602,7 +641,7 @@ final class StreamEncoder {
                 n++;
                 position++;
             }
-            position += commandCopy[k];
+            position += commandOutput[k];
         }
         if (!contextModeling) {
             int[] histogram = new int[NUM_LITERAL_SYMBOLS];

@@ -28,12 +28,12 @@ import java.io.OutputStream;
  * output is a standard brotli stream that any brotli decoder can read.
  *
  * <p>The encoder is deliberately simple: LZ77 matching with hash chains,
- * literal context modeling (quality 4 and up), and one prefix code per symbol
- * category otherwise. It does not use block splitting or the static
- * dictionary, so at the highest qualities its output is larger than that of
- * the native encoder. Prefer {@link com.aayushatharva.brotli4j.encoder.Encoder}
- * where native libraries are available. For an {@link OutputStream} that
- * compresses, see {@link PureJavaBrotliOutputStream}.
+ * and from quality 4 also literal context modeling and static dictionary
+ * references. It does not use block splitting or optimal parsing, so at the
+ * highest qualities its output is larger than that of the native encoder.
+ * Prefer {@link com.aayushatharva.brotli4j.encoder.Encoder} where native
+ * libraries are available. For an {@link OutputStream} that compresses, see
+ * {@link PureJavaBrotliOutputStream}.
  *
  * <p>All methods are thread-safe; each call uses its own encoder state.
  */

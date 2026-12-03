@@ -167,6 +167,73 @@ class PureJavaDecoderTest {
     }
 
     @Test
+    void inputStreamWithMixedReads() throws IOException {
+        // Several meta-blocks: the native encoder starts a new one every few hundred KB.
+        byte[] input = new byte[3_000_000];
+        Random random = new Random(21);
+        for (int i = 0; i < input.length; i += sampleText.length) {
+            System.arraycopy(sampleText, 0, input, i, Math.min(sampleText.length, input.length - i));
+            input[Math.min(input.length - 1, i + random.nextInt(sampleText.length))] ^= 1;
+        }
+        byte[] compressed = Encoder.compress(input, new Encoder.Parameters().setQuality(5).setWindow(18));
+        InputStream chunky = new FilterInputStream(new ByteArrayInputStream(compressed)) {
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                return super.read(b, off, Math.min(len, 1 + random.nextInt(5000)));
+            }
+        };
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (PureJavaBrotliInputStream in = new PureJavaBrotliInputStream(chunky)) {
+            byte[] chunk = new byte[100_000];
+            while (true) {
+                int kind = random.nextInt(4);
+                if (kind == 0) {
+                    int b = in.read();
+                    if (b < 0) {
+                        break;
+                    }
+                    out.write(b);
+                } else if (kind == 1) {
+                    long skipped = in.skip(random.nextInt(300));
+                    out.write(Arrays.copyOfRange(input, out.size(), out.size() + (int) skipped));
+                } else {
+                    int n = in.read(chunk, 0, 1 + random.nextInt(chunk.length));
+                    if (n < 0) {
+                        break;
+                    }
+                    out.write(chunk, 0, n);
+                }
+            }
+            assertEquals(-1, in.read());
+            assertEquals(0, in.available());
+        }
+        assertArrayEquals(input, out.toByteArray());
+    }
+
+    @Test
+    void inputStreamErrors() throws IOException {
+        byte[] compressed = Encoder.compress(sampleText);
+        // Output cap.
+        try (InputStream in = new PureJavaBrotliInputStream(new ByteArrayInputStream(compressed), 100, false)) {
+            assertThrows(IOException.class, () -> readAll(in));
+            assertThrows(IOException.class, in::read);
+        }
+        // Truncated input.
+        byte[] truncated = Arrays.copyOf(compressed, compressed.length / 2);
+        try (InputStream in = new PureJavaBrotliInputStream(new ByteArrayInputStream(truncated))) {
+            assertThrows(IOException.class, () -> readAll(in));
+        }
+        // Closed stream.
+        InputStream in = new PureJavaBrotliInputStream(new ByteArrayInputStream(compressed));
+        in.close();
+        assertThrows(IOException.class, in::read);
+        // Empty brotli stream.
+        try (InputStream empty = new PureJavaBrotliInputStream(new ByteArrayInputStream(new byte[]{6}))) {
+            assertEquals(-1, empty.read());
+        }
+    }
+
+    @Test
     void honorsMaxOutputSize() throws IOException {
         byte[] compressed = Encoder.compress(sampleText);
         assertArrayEquals(sampleText, PureJavaDecoder.decompress(compressed, sampleText.length));
@@ -297,5 +364,15 @@ class PureJavaDecoderTest {
             sb.append(String.format("%02x", b & 0xFF));
         }
         return sb.toString();
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            out.write(buffer, 0, n);
+        }
+        return out.toByteArray();
     }
 }

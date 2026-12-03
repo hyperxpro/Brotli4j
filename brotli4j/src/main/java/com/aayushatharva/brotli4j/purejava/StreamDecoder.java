@@ -83,46 +83,70 @@ final class StreamDecoder {
         return pos;
     }
 
+    /** Decodes the whole stream. */
     void decode() throws IOException {
-        int windowBits = readWindowBits();
-        windowSize = 1 << windowBits;
-        maxBackwardDistance = windowSize - WINDOW_GAP;
-        ring = new byte[Math.min(windowSize, INITIAL_RING_SIZE)];
-        updateFastLimit();
-
-        boolean last = false;
-        while (!last) {
-            last = br.readBits(1) == 1;
-            if (last && br.readBits(1) == 1) {
-                break; // ISLASTEMPTY
-            }
-            int nibbles = br.readBits(2) + 4;
-            if (nibbles == 7) {
-                skipMetadata();
-                continue;
-            }
-            int metaBlockLength = 0;
-            for (int i = 0; i < nibbles; i++) {
-                int nibble = br.readBits(4);
-                if (i + 1 == nibbles && nibbles > 4 && nibble == 0) {
-                    throw formatError("exuberant nibble in meta-block length");
-                }
-                metaBlockLength |= nibble << (4 * i);
-            }
-            metaBlockLength++;
-            boolean uncompressed = !last && br.readBits(1) == 1;
-            if (uncompressed) {
-                br.alignToByte();
-                for (int i = 0; i < metaBlockLength; i++) {
-                    put(br.readBits(8));
-                }
-            } else {
-                decodeCompressedMetaBlock(metaBlockLength);
-            }
-            flush();
+        while (decodeNext()) {
+            // Keep going until the last meta-block.
         }
+    }
+
+    private boolean started;
+    private boolean finished;
+
+    /**
+     * Decodes the stream header, if not done yet, and the next meta-block,
+     * and writes its output.
+     *
+     * @return {@code false} once the end of the stream has been decoded
+     */
+    boolean decodeNext() throws IOException {
+        if (finished) {
+            return false;
+        }
+        if (!started) {
+            started = true;
+            int windowBits = readWindowBits();
+            windowSize = 1 << windowBits;
+            maxBackwardDistance = windowSize - WINDOW_GAP;
+            ring = new byte[Math.min(windowSize, INITIAL_RING_SIZE)];
+            updateFastLimit();
+        }
+        boolean last = br.readBits(1) == 1;
+        if (last && br.readBits(1) == 1) {
+            return finish(); // ISLASTEMPTY
+        }
+        int nibbles = br.readBits(2) + 4;
+        if (nibbles == 7) {
+            skipMetadata();
+            return last ? finish() : true;
+        }
+        int metaBlockLength = 0;
+        for (int i = 0; i < nibbles; i++) {
+            int nibble = br.readBits(4);
+            if (i + 1 == nibbles && nibbles > 4 && nibble == 0) {
+                throw formatError("exuberant nibble in meta-block length");
+            }
+            metaBlockLength |= nibble << (4 * i);
+        }
+        metaBlockLength++;
+        boolean uncompressed = !last && br.readBits(1) == 1;
+        if (uncompressed) {
+            br.alignToByte();
+            for (int i = 0; i < metaBlockLength; i++) {
+                put(br.readBits(8));
+            }
+        } else {
+            decodeCompressedMetaBlock(metaBlockLength);
+        }
+        flush();
+        return last ? finish() : true;
+    }
+
+    private boolean finish() throws IOException {
+        finished = true;
         br.alignToByte();
         flush();
+        return false;
     }
 
     private int readWindowBits() throws IOException {
