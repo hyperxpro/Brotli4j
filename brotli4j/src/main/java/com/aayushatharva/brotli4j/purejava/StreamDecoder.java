@@ -1,5 +1,5 @@
 /*
- *    Copyright (c) 2020-2026, Aayush Atharva
+ *    Copyright (c) 2026, Andreas Røsdal
  *
  *    Brotli4j licenses this file to you under the
  *    Apache License, Version 2.0 (the "License");
@@ -14,7 +14,7 @@
  *    See the License for the specific language governing permissions and
  *    limitations under the License.
  */
-package com.aayushatharva.brotli4j.decoder.purejava;
+package com.aayushatharva.brotli4j.purejava;
 
 import java.io.IOException;
 import java.io.OutputStream;

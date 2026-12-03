@@ -236,7 +236,7 @@
                                     exports com.aayushatharva.brotli4j;
                                     exports com.aayushatharva.brotli4j.common;
                                     exports com.aayushatharva.brotli4j.decoder;
-                                    exports com.aayushatharva.brotli4j.decoder.purejava;
+                                    exports com.aayushatharva.brotli4j.purejava;
                                     exports com.aayushatharva.brotli4j.encoder;
                                     uses com.aayushatharva.brotli4j.service.BrotliNativeProvider;
                                     }

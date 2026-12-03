@@ -641,23 +641,28 @@ public class Example {
 }
 ```
 
-### Pure Java decoder:
+### Pure Java encoder and decoder:
 
-`PureJavaDecoder` decodes brotli without JNI, so it needs no native library and works on any platform that runs Java 8+.
-It is slower than the native decoder (roughly a third of its speed), and it can only decode; compression still requires
-the native library.
+`PureJavaEncoder` and `PureJavaDecoder` compress and decompress brotli without JNI, so they need no native library and
+work on any platform that runs Java 8+. They are slower than the native implementation. The encoder is deliberately
+simple (no block splitting, context modeling or static dictionary), so its output is somewhat larger than that of the
+native encoder at high qualities.
 
 ```java
-import com.aayushatharva.brotli4j.decoder.purejava.PureJavaDecoder;
+import com.aayushatharva.brotli4j.purejava.PureJavaDecoder;
+import com.aayushatharva.brotli4j.purejava.PureJavaEncoder;
 
 // No Brotli4jLoader.ensureAvailability() needed
+byte[] compressed = PureJavaEncoder.compress(data);
+byte[] fast = PureJavaEncoder.compress(data, 5, 22); // quality 0-11, window 10-24
 byte[] decompressed = PureJavaDecoder.decompress(compressed);
 
 // With a cap on the decompressed size, to guard against decompression bombs
 byte[] capped = PureJavaDecoder.decompress(compressed, maxOutputSize);
 
 // Streaming, from an InputStream to an OutputStream
-long size = PureJavaDecoder.decompress(inputStream, outputStream);
+PureJavaEncoder.compress(inputStream, outputStream);
+PureJavaDecoder.decompress(inputStream, outputStream);
 ```
 
 ### Additional Notes
