@@ -26,6 +26,8 @@ public class DecoderJNI {
 
     private static native void nativeDestroy(long[] context);
 
+    private static native boolean nativeEnableLargeWindow(long[] context);
+
     private static native boolean nativeAttachDictionary(long[] context, ByteBuffer dictionary);
 
     public enum Status {
@@ -68,6 +70,26 @@ public class DecoderJNI {
             this.inputBuffer = nativeCreate(this.context);
             if (this.context[0] == 0) {
                 throw new IOException("failed to initialize native brotli decoder");
+            }
+        }
+
+        /**
+         * Enables decoding of large-window brotli streams. Must be called
+         * before any input is pushed.
+         *
+         * @throws IOException           if the native decoder rejects the parameter
+         * @throws IllegalStateException if decoding has started or the decoder is destroyed
+         */
+        @Local
+        public void enableLargeWindow() throws IOException {
+            if (context[0] == 0) {
+                throw new IllegalStateException("brotli decoder is already destroyed");
+            }
+            if (!fresh) {
+                throw new IllegalStateException("decoding is already started");
+            }
+            if (!nativeEnableLargeWindow(context)) {
+                throw new IOException("failed to enable large-window brotli decoding");
             }
         }
 

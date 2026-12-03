@@ -81,6 +81,10 @@ Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeDestroy(
     JNIEnv* env, jobject /*jobj*/, jlongArray ctx);
 
 JNIEXPORT jboolean JNICALL
+Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeEnableLargeWindow(
+    JNIEnv* env, jobject jobj, jlongArray ctx);
+
+JNIEXPORT jboolean JNICALL
 Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeAttachDictionary(
     JNIEnv* env, jobject /*jobj*/, jlongArray ctx, jobject dictionary);
 

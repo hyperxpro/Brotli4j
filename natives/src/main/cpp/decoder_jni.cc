@@ -228,6 +228,16 @@ Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeDestroy(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeEnableLargeWindow(
+    JNIEnv* env, jobject /*jobj*/, jlongArray ctx) {
+  jlong context[3];
+  env->GetLongArrayRegion(ctx, 0, 3, context);
+  DecoderHandle* handle = getHandle(reinterpret_cast<void*>(context[0]));
+  return static_cast<jboolean>(BrotliDecoderSetParameter(
+      handle->state, BROTLI_DECODER_PARAM_LARGE_WINDOW, 1));
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeAttachDictionary(
     JNIEnv* env, jobject /*jobj*/, jlongArray ctx, jobject dictionary) {
   jlong context[3];
