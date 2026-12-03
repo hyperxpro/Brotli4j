@@ -64,6 +64,21 @@ public final class DirectDecompress {
     }
 
     /**
+     * Decodes the given data with an output cap, optionally accepting
+     * large-window brotli streams.
+     *
+     * @param compressedData compressed data
+     * @param maxOutputSize  cap on total decompressed bytes; {@code 0} for no cap
+     * @param largeWindow    {@code true} to accept large-window streams
+     * @return {@link DirectDecompress} instance
+     * @throws IOException If an error occurs during decoding, or output exceeds {@code maxOutputSize}
+     * @see Decoder#decompress(byte[], int, boolean)
+     */
+    public static DirectDecompress decompress(byte[] compressedData, int maxOutputSize, boolean largeWindow) throws IOException {
+        return Decoder.decompress(compressedData, maxOutputSize, largeWindow);
+    }
+
+    /**
      * Get the result of decompression.
      *
      * @return {@link DecoderJNI.Status}

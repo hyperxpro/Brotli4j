@@ -641,6 +641,24 @@ public class Example {
 }
 ```
 
+### Decompressing large-window streams:
+
+Large-window brotli streams ([RFC 9841](https://www.rfc-editor.org/rfc/rfc9841.html#section-6)), which can use windows
+up to 1 GiB and are produced by some tools (for example, in PDF files), are rejected by default.
+Opt in before decoding starts:
+
+```java
+// Direct API, with a cap on the decompressed size
+DirectDecompress result = Decoder.decompress(compressed, maxOutputSize, true);
+
+// Streaming API: call before the first read
+BrotliInputStream brotliInputStream = new BrotliInputStream(inFile);
+brotliInputStream.enableLargeWindow();
+```
+
+The decoder may allocate a buffer as large as the window that the stream declares, so only enable this for
+trusted input, or bound the output size.
+
 ### Additional Notes
 
 > [!NOTE]

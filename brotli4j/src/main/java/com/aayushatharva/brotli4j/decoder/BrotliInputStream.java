@@ -71,6 +71,18 @@ public class BrotliInputStream extends InputStream {
         decoder.attachDictionary(dictionary);
     }
 
+    /**
+     * Enables decoding of large-window brotli streams. Must be called before
+     * the first read.
+     *
+     * @throws IOException           if the native decoder rejects the parameter
+     * @throws IllegalStateException if reading has started or the stream is closed
+     */
+    @Local
+    public void enableLargeWindow() throws IOException {
+        decoder.enableLargeWindow();
+    }
+
     public void enableEagerOutput() {
         decoder.enableEagerOutput();
     }

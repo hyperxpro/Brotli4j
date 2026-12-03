@@ -83,10 +83,34 @@ public class Decoder implements AutoCloseable {
      */
     @Local
     public static DirectDecompress decompress(byte[] data, int maxOutputSize) throws IOException {
+        return decompress(data, maxOutputSize, false);
+    }
+
+    /**
+     * Decodes the given data buffer with an output cap, optionally accepting
+     * large-window brotli streams.
+     *
+     * <p>
+     * Large-window streams (RFC 9841 / RFC 7932 extension) may use windows up to
+     * 1 GiB and are rejected by default. Only enable this for trusted input, or
+     * combine it with {@code maxOutputSize}, since the decoder may allocate a
+     * ring buffer as large as the window declared in the stream.
+     *
+     * @param data          byte array of data to be decoded
+     * @param maxOutputSize cap on total decompressed bytes; {@code 0} for no cap
+     * @param largeWindow   {@code true} to accept large-window streams
+     * @return {@link DirectDecompress} instance
+     * @throws IOException If an error occurs during decoding, or output exceeds {@code maxOutputSize}
+     */
+    @Local
+    public static DirectDecompress decompress(byte[] data, int maxOutputSize, boolean largeWindow) throws IOException {
         DecoderJNI.Wrapper decoder = new DecoderJNI.Wrapper(data.length);
         ArrayList<byte[]> output = new ArrayList<>();
         int totalOutputSize = 0;
         try {
+            if (largeWindow) {
+                decoder.enableLargeWindow();
+            }
             decoder.getInputBuffer().put(data);
             decoder.push(data.length);
             while (decoder.getStatus() != DecoderJNI.Status.DONE) {
@@ -135,6 +159,18 @@ public class Decoder implements AutoCloseable {
             offset += chunk.length;
         }
         return new DirectDecompress(decoder.getStatus(), result, null);
+    }
+
+    /**
+     * Enables decoding of large-window brotli streams. Must be called before
+     * any data is read.
+     *
+     * @throws IOException           if the native decoder rejects the parameter
+     * @throws IllegalStateException if decoding has started or the decoder is closed
+     */
+    @Local
+    public void enableLargeWindow() throws IOException {
+        decoder.enableLargeWindow();
     }
 
     @Upstream
