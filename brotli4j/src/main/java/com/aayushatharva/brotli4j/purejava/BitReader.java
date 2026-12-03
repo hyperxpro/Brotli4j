@@ -31,9 +31,9 @@ final class BitReader {
     private int bufferLimit;
     private boolean eof;
 
-    /** Bits that have been read from the input but not yet consumed. */
-    private long accumulator;
-    private int bitCount;
+    /** Bits that have been read from the input but not yet consumed (read directly by {@link HuffmanCode}). */
+    long accumulator;
+    int bitCount;
 
     BitReader(InputStream in) {
         this.in = in;
@@ -69,16 +69,26 @@ final class BitReader {
 
     /**
      * Makes at least {@code n} bits (at most 56) available, unless the input
-     * ends first.
+     * ends first. Reads ahead as far as the buffer allows.
      */
     void fill(int n) throws IOException {
-        while (bitCount < n) {
-            int b = nextByte();
-            if (b < 0) {
+        if (bitCount >= n) {
+            return;
+        }
+        while (bitCount <= 48) {
+            if (bufferPos < bufferLimit) {
+                accumulator |= ((long) (buffer[bufferPos++] & 0xFF)) << bitCount;
+                bitCount += 8;
+            } else if (bitCount >= n) {
                 return;
+            } else {
+                int b = nextByte();
+                if (b < 0) {
+                    return;
+                }
+                accumulator |= ((long) b) << bitCount;
+                bitCount += 8;
             }
-            accumulator |= ((long) b) << bitCount;
-            bitCount += 8;
         }
     }
 
@@ -97,10 +107,9 @@ final class BitReader {
 
     /** Reads {@code n} bits, 0 &lt;= n &lt;= 32. */
     int readBits(int n) throws IOException {
-        if (n == 0) {
-            return 0;
+        if (bitCount < n) {
+            fill(n);
         }
-        fill(n);
         if (n > bitCount) {
             throw new IOException("Truncated brotli stream");
         }

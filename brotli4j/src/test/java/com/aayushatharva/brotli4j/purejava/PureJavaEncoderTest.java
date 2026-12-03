@@ -28,6 +28,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -151,7 +152,9 @@ class PureJavaEncoderTest {
             long read = PureJavaEncoder.compress(chunky, out, 5, window);
             assertEquals(input.length, read);
             assertDecodes(input, out.toByteArray(), "stream with window " + window);
-            assertTrue(out.size() < input.length / 10, "compressed size " + out.size());
+            // A 64 KiB window cannot reach the previous copy of the 80 KB text; a 4 MiB window can.
+            int maxSize = window == 16 ? input.length / 5 : input.length / 50;
+            assertTrue(out.size() < maxSize, "compressed size " + out.size() + " with window " + window);
         }
 
         // The byte[] API splits input into the same blocks.
@@ -183,6 +186,79 @@ class PureJavaEncoderTest {
         byte[] compressed = PureJavaEncoder.compress(random);
         assertDecodes(random, compressed, "random data");
         assertTrue(compressed.length <= random.length + 16, "compressed size " + compressed.length);
+    }
+
+    @Test
+    void outputStreamWithMixedWritesAndFlushes() throws IOException {
+        byte[] input = new byte[StreamEncoder.BLOCK_SIZE * 2 + 5000];
+        for (int i = 0; i < input.length; i += sampleText.length) {
+            System.arraycopy(sampleText, 0, input, i, Math.min(sampleText.length, input.length - i));
+        }
+        Random random = new Random(11);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (PureJavaBrotliOutputStream brotli = new PureJavaBrotliOutputStream(out, 6, 18)) {
+            int position = 0;
+            while (position < input.length) {
+                int kind = random.nextInt(10);
+                if (kind == 0) {
+                    brotli.write(input[position++]);
+                } else {
+                    int n = Math.min(input.length - position, 1 + random.nextInt(kind < 5 ? 100 : 300_000));
+                    brotli.write(input, position, n);
+                    position += n;
+                }
+                if (random.nextInt(20) == 0) {
+                    brotli.flush();
+                    // Everything written so far must be decodable now.
+                    assertArrayEquals(Arrays.copyOf(input, position), decodeAvailable(out.toByteArray()));
+                }
+            }
+        }
+        assertDecodes(input, out.toByteArray(), "output stream");
+    }
+
+    @Test
+    void outputStreamLifecycle() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PureJavaBrotliOutputStream brotli = new PureJavaBrotliOutputStream(out);
+        brotli.finish();
+        assertThrows(IOException.class, () -> brotli.write(1));
+        brotli.close();
+        brotli.close();
+        assertDecodes(new byte[0], out.toByteArray(), "empty output stream");
+
+        ByteArrayOutputStream flushedOnly = new ByteArrayOutputStream();
+        try (PureJavaBrotliOutputStream s = new PureJavaBrotliOutputStream(flushedOnly)) {
+            s.flush();
+            s.flush();
+        }
+        assertDecodes(new byte[0], flushedOnly.toByteArray(), "flush without data");
+    }
+
+    /** Decodes a possibly unfinished stream with the native decoder, returning all available output. */
+    private static byte[] decodeAvailable(byte[] compressed) throws IOException {
+        DecoderJNI.Wrapper decoder = new DecoderJNI.Wrapper(Math.max(1, compressed.length));
+        ByteArrayOutputStream result = new ByteArrayOutputStream();
+        try {
+            decoder.getInputBuffer().put(compressed);
+            decoder.push(compressed.length);
+            while (true) {
+                if (decoder.hasOutput() || decoder.getStatus() == DecoderJNI.Status.NEEDS_MORE_OUTPUT) {
+                    ByteBuffer chunk = decoder.pull();
+                    byte[] bytes = new byte[chunk.remaining()];
+                    chunk.get(bytes);
+                    result.write(bytes);
+                } else if (decoder.getStatus() == DecoderJNI.Status.OK) {
+                    decoder.push(0);
+                } else {
+                    break;
+                }
+            }
+            assertEquals(DecoderJNI.Status.NEEDS_MORE_INPUT, decoder.getStatus());
+        } finally {
+            decoder.destroy();
+        }
+        return result.toByteArray();
     }
 
     @Test

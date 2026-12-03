@@ -23,10 +23,10 @@ import java.io.OutputStream;
 import java.util.Arrays;
 
 /**
- * A simple brotli encoder: LZ77 with hash chains, and one prefix code per
- * category for each meta-block (no block splitting, context modeling or
- * static dictionary references). Incompressible meta-blocks are stored
- * uncompressed.
+ * A simple brotli encoder: LZ77 with hash chains, literal context modeling
+ * (from quality 4), and otherwise one prefix code per category for each
+ * meta-block (no block splitting or static dictionary references).
+ * Incompressible meta-blocks are stored uncompressed.
  */
 final class StreamEncoder {
     /** Input bytes per meta-block. */
@@ -43,8 +43,8 @@ final class StreamEncoder {
     /** Rebase hash positions when they pass this value, to avoid int overflow. */
     private static final int REBASE_THRESHOLD = 1 << 30;
 
-    private static final int[] MAX_CHAIN = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048};
-    private static final int[] NICE_LENGTH = {8, 16, 24, 32, 64, 96, 128, 192, 258, 512, 1024, 2048};
+    private static final int[] MAX_CHAIN = {2, 4, 8, 12, 16, 32, 48, 64, 96, 128, 192, 256};
+    private static final int[] NICE_LENGTH = {8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 258};
     /** Command cell for (insert code range, copy code range) with an explicit distance. */
     private static final int[][] EXPLICIT_CELL = {{2, 3, 6}, {4, 5, 8}, {7, 9, 10}};
 
@@ -58,6 +58,11 @@ final class StreamEncoder {
     private final int niceLength;
     private final boolean lazy;
     private final boolean hashInsideMatches;
+    /** Whether literals are split between several prefix codes by context. */
+    private final boolean contextModeling;
+    private final int maxLiteralClusters;
+    /** After {@code 1 << skipShift} positions without a match, the search starts skipping positions. */
+    private final int skipShift;
 
     /** Input data; {@code buffer[i]} is at stream position {@code base + i}. */
     private byte[] buffer;
@@ -92,7 +97,10 @@ final class StreamEncoder {
         this.maxChain = MAX_CHAIN[quality];
         this.niceLength = NICE_LENGTH[quality];
         this.lazy = quality >= 4;
-        this.hashInsideMatches = quality >= 2;
+        this.hashInsideMatches = quality >= 1;
+        this.contextModeling = quality >= 4;
+        this.maxLiteralClusters = quality >= 9 ? 32 : 16;
+        this.skipShift = quality <= 4 ? 6 : quality <= 9 ? 7 : 8;
         int prevSize = Math.min(1 << windowBits, MAX_PREV_SIZE);
         if (expectedInputSize >= 0) {
             prevSize = Math.min(prevSize, Math.max(1 << 10, Integer.highestOneBit(Math.max(1, expectedInputSize)) << 1));
@@ -136,43 +144,86 @@ final class StreamEncoder {
 
     /** Compresses a stream and returns the number of input bytes. */
     long compress(InputStream in, OutputStream out) throws IOException {
-        int windowSize = 1 << windowBits;
-        buffer = new byte[windowSize + BLOCK_SIZE];
+        startStream();
+        byte[] chunk = new byte[64 * 1024];
+        int n;
+        while ((n = in.read(chunk)) != -1) {
+            write(chunk, 0, n, out);
+        }
+        finish(out);
+        return totalIn;
+    }
+
+    // Streaming state: buffer[blockStart, filled) is the input not yet encoded.
+    private int filled;
+    private int blockStart;
+    private long totalIn;
+
+    /** Prepares for {@link #write}, {@link #flush} and {@link #finish}. */
+    void startStream() {
+        buffer = new byte[(1 << windowBits) + BLOCK_SIZE];
         base = 0;
+        filled = 0;
+        blockStart = 0;
         pending = new BitWriter(256);
         writeWindowBits(pending);
-        int filled = 0;
-        long total = 0;
-        int lookahead = in.read();
-        if (lookahead < 0) {
-            pending.writeBits(2, 3); // ISLAST, ISLASTEMPTY
+    }
+
+    void write(byte[] data, int offset, int length, OutputStream out) throws IOException {
+        totalIn += length;
+        while (length > 0) {
+            if (filled - blockStart == BLOCK_SIZE) {
+                // More input follows, so this block is not the last one.
+                encodeBlock(blockStart, filled, false, out);
+                startNextBlock();
+            }
+            int n = Math.min(length, blockStart + BLOCK_SIZE - filled);
+            System.arraycopy(data, offset, buffer, filled, n);
+            filled += n;
+            offset += n;
+            length -= n;
         }
-        while (lookahead >= 0) {
-            int start = filled;
-            buffer[filled++] = (byte) lookahead;
-            while (filled - start < BLOCK_SIZE) {
-                int n = in.read(buffer, filled, start + BLOCK_SIZE - filled);
-                if (n < 0) {
-                    break;
-                }
-                filled += n;
-            }
-            lookahead = in.read();
-            total += filled - start;
-            encodeBlock(start, filled, lookahead < 0, out);
-            if (lookahead >= 0) {
-                int keep = Math.min(filled, windowSize);
-                System.arraycopy(buffer, filled - keep, buffer, 0, keep);
-                base += filled - keep;
-                filled = keep;
-                if (base > REBASE_THRESHOLD) {
-                    rebase();
-                }
-            }
+    }
+
+    /**
+     * Encodes the buffered input and pads the output to a byte boundary, so
+     * that a decoder can recover everything written so far.
+     */
+    void flush(OutputStream out) throws IOException {
+        if (filled > blockStart) {
+            encodeBlock(blockStart, filled, false, out);
+            startNextBlock();
+        }
+        // An empty metadata meta-block ends at a byte boundary.
+        pending.writeBits(6, 6); // ISLAST = 0, MNIBBLES = 0 (metadata), reserved = 0, MSKIPBYTES = 0
+        pending.alignToByte();
+        pending.flushBytes(out);
+    }
+
+    /** Encodes the remaining input as the last meta-block. */
+    void finish(OutputStream out) throws IOException {
+        if (filled > blockStart) {
+            encodeBlock(blockStart, filled, true, out);
+        } else {
+            pending.writeBits(2, 3); // ISLAST, ISLASTEMPTY
         }
         pending.alignToByte();
         pending.flushBytes(out);
-        return total;
+        blockStart = filled;
+    }
+
+    /** Makes room for the next block, keeping one window of history. */
+    private void startNextBlock() {
+        if (filled + BLOCK_SIZE > buffer.length) {
+            int keep = Math.min(filled, 1 << windowBits);
+            System.arraycopy(buffer, filled - keep, buffer, 0, keep);
+            base += filled - keep;
+            filled = keep;
+            if (base > REBASE_THRESHOLD) {
+                rebase();
+            }
+        }
+        blockStart = filled;
     }
 
     private void writeWindowBits(BitWriter writer) {
@@ -346,13 +397,21 @@ final class StreamEncoder {
         numCommands = 0;
         int i = start;
         int literalStart = start;
+        int misses = 0;
         while (i < end) {
             hashUpTo(i, end);
             findMatch(i, end);
             if (matchLength == 0) {
-                i++;
+                // Move faster through data that does not compress.
+                int step = 1 + (++misses >> skipShift);
+                if (step > 1) {
+                    hashUpTo(i + 1, end);
+                    nextToHash = Math.max(nextToHash, base + i + step);
+                }
+                i += step;
                 continue;
             }
+            misses = 0;
             int length = matchLength;
             int distance = matchDistance;
             int score = matchScore;
@@ -435,7 +494,6 @@ final class StreamEncoder {
     }
 
     private void writeCompressedMetaBlock(BitWriter writer, int start, int end, boolean last) {
-        int[] literalHistogram = new int[NUM_LITERAL_SYMBOLS];
         int[] commandHistogram = new int[NUM_COMMAND_SYMBOLS];
         int[] distanceHistogram = new int[NUM_DISTANCE_SYMBOLS];
         int[] commandSymbol = new int[numCommands];
@@ -443,9 +501,7 @@ final class StreamEncoder {
         int[] distanceExtraBits = new int[numCommands];
         int[] distanceExtra = new int[numCommands];
 
-        for (int i = start; i < end; i++) {
-            literalHistogram[buffer[i] & 0xFF]++;
-        }
+        LiteralContextModel literalModel = chooseLiteralModel(start);
         for (int k = 0; k < numCommands; k++) {
             int insertCode = lengthCode(Tables.INSERT_LENGTH_BASE, commandInsert[k]);
             int copyLength = commandCopy[k];
@@ -477,9 +533,17 @@ final class StreamEncoder {
         writeMetaBlockHeader(writer, end - start, last, false);
         writer.writeBits(3, 0); // NBLTYPESL, NBLTYPESI, NBLTYPESD = 1
         writer.writeBits(6, 0); // NPOSTFIX = 0, NDIRECT = 0
-        writer.writeBits(2, 0); // context mode of the literal block type
-        writer.writeBits(2, 0); // NTREESL = 1, NTREESD = 1
-        PrefixCode literalCode = PrefixCode.buildAndWrite(writer, literalHistogram, NUM_LITERAL_SYMBOLS);
+        writer.writeBits(2, literalModel.mode); // context mode of the literal block type
+        writeContextMap(writer, literalModel.contextMap, literalModel.numClusters);
+        writer.writeBits(1, 0); // NTREESD = 1
+        PrefixCode[] literalCodes = new PrefixCode[literalModel.numClusters];
+        for (int i = 0; i < literalCodes.length; i++) {
+            literalCodes[i] = PrefixCode.buildAndWrite(writer, literalModel.histograms[i], NUM_LITERAL_SYMBOLS);
+        }
+        // With one code for all literals, there is no need to track the context.
+        PrefixCode singleLiteralCode = literalCodes.length == 1 ? literalCodes[0] : null;
+        int[] contextMap = literalModel.contextMap;
+        int mode = literalModel.mode;
         PrefixCode commandCode = PrefixCode.buildAndWrite(writer, commandHistogram, NUM_COMMAND_SYMBOLS);
         PrefixCode distanceCode = PrefixCode.buildAndWrite(writer, distanceHistogram, NUM_DISTANCE_SYMBOLS);
 
@@ -495,7 +559,14 @@ final class StreamEncoder {
             int copyLength = Math.max(commandCopy[k], Tables.COPY_LENGTH_BASE[copyCode]);
             writer.writeBits(Tables.COPY_LENGTH_EXTRA[copyCode], copyLength - Tables.COPY_LENGTH_BASE[copyCode]);
             for (int i = 0; i < commandInsert[k]; i++) {
-                literalCode.writeSymbol(writer, buffer[position++] & 0xFF);
+                int literal = buffer[position] & 0xFF;
+                if (singleLiteralCode != null) {
+                    singleLiteralCode.writeSymbol(writer, literal);
+                } else {
+                    int context = LiteralContextModel.context(mode, byteAt(position - 1), byteAt(position - 2));
+                    literalCodes[contextMap[context]].writeSymbol(writer, literal);
+                }
+                position++;
             }
             if (distanceSymbol[k] >= 0) {
                 distanceCode.writeSymbol(writer, distanceSymbol[k]);
@@ -503,5 +574,72 @@ final class StreamEncoder {
             }
             position += commandCopy[k];
         }
+    }
+
+    /** The byte at buffer index {@code i}, or 0 before the start of the stream. */
+    private int byteAt(int i) {
+        return i >= 0 ? buffer[i] & 0xFF : 0;
+    }
+
+    /** Collects the literals of the current commands and picks how to code them. */
+    private LiteralContextModel chooseLiteralModel(int start) {
+        int count = 0;
+        for (int k = 0; k < numCommands; k++) {
+            count += commandInsert[k];
+        }
+        byte[] literals = new byte[count];
+        byte[] previous1 = contextModeling ? new byte[count] : null;
+        byte[] previous2 = contextModeling ? new byte[count] : null;
+        int n = 0;
+        int position = start;
+        for (int k = 0; k < numCommands; k++) {
+            for (int i = 0; i < commandInsert[k]; i++) {
+                literals[n] = buffer[position];
+                if (contextModeling) {
+                    previous1[n] = (byte) byteAt(position - 1);
+                    previous2[n] = (byte) byteAt(position - 2);
+                }
+                n++;
+                position++;
+            }
+            position += commandCopy[k];
+        }
+        if (!contextModeling) {
+            int[] histogram = new int[NUM_LITERAL_SYMBOLS];
+            for (byte b : literals) {
+                histogram[b & 0xFF]++;
+            }
+            return LiteralContextModel.single(histogram);
+        }
+        return LiteralContextModel.choose(literals, previous1, previous2, count, maxLiteralClusters);
+    }
+
+    /** Writes the number of trees and a context map (RFC 7932 section 7.3), without run-length coding. */
+    private static void writeContextMap(BitWriter writer, int[] map, int numTrees) {
+        writeVarLenUint8(writer, numTrees - 1);
+        if (numTrees < 2) {
+            return;
+        }
+        writer.writeBits(1, 0); // RLEMAX = 0
+        int[] histogram = new int[numTrees];
+        for (int v : map) {
+            histogram[v]++;
+        }
+        PrefixCode code = PrefixCode.buildAndWrite(writer, histogram, numTrees);
+        for (int v : map) {
+            code.writeSymbol(writer, v);
+        }
+        writer.writeBits(1, 0); // no inverse move-to-front
+    }
+
+    private static void writeVarLenUint8(BitWriter writer, int value) {
+        if (value == 0) {
+            writer.writeBits(1, 0);
+            return;
+        }
+        int bits = log2Floor(value);
+        writer.writeBits(1, 1);
+        writer.writeBits(3, bits);
+        writer.writeBits(bits, value - (1 << bits));
     }
 }

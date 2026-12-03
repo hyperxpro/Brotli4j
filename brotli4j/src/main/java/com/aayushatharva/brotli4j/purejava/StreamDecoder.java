@@ -53,6 +53,8 @@ final class StreamDecoder {
     private long pos;
     /** Number of bytes written to {@link #out}. */
     private long flushed;
+    /** Bytes can be stored at positions below this without growing, flushing or checking the output cap. */
+    private long fastLimit;
 
     /** The last four distances; the most recent is {@code distRb[(distRbIdx - 1) & 3]}. */
     private final int[] distRb = {16, 15, 11, 4};
@@ -86,6 +88,7 @@ final class StreamDecoder {
         windowSize = 1 << windowBits;
         maxBackwardDistance = windowSize - WINDOW_GAP;
         ring = new byte[Math.min(windowSize, INITIAL_RING_SIZE)];
+        updateFastLimit();
 
         boolean last = false;
         while (!last) {
@@ -223,6 +226,8 @@ final class StreamDecoder {
         int literalType = 0;
         int contextOffset = contextModes[0] << 9;
 
+        int p1 = previousByte(1);
+        int p2 = previousByte(2);
         while (remaining > 0) {
             if (blockLength[1] == 0) {
                 switchBlockType(1);
@@ -248,9 +253,16 @@ final class StreamDecoder {
                     contextOffset = contextModes[literalType] << 9;
                 }
                 blockLength[0]--;
-                int context = contextLookup[contextOffset + previousByte(1)]
-                        | contextLookup[contextOffset + 256 + previousByte(2)];
-                put(literalCodes[literalContextMap[(literalType << 6) + context]].read(br));
+                int context = contextLookup[contextOffset + p1] | contextLookup[contextOffset + 256 + p2];
+                int literal = literalCodes[literalContextMap[(literalType << 6) + context]].read(br);
+                if (pos < fastLimit) {
+                    ring[(int) pos & (ring.length - 1)] = (byte) literal;
+                    pos++;
+                } else {
+                    put(literal);
+                }
+                p2 = p1;
+                p1 = literal;
             }
             if (remaining == 0) {
                 break; // The copy part of the last command is ignored.
@@ -283,11 +295,11 @@ final class StreamDecoder {
                 if (copyLength > remaining) {
                     throw formatError("copy length exceeds meta-block length");
                 }
-                for (int i = 0; i < copyLength; i++) {
-                    put(ring[(int) (pos - distance) & (ring.length - 1)]);
-                }
+                copy(distance, copyLength);
                 remaining -= copyLength;
             }
+            p1 = previousByte(1);
+            p2 = previousByte(2);
         }
     }
 
@@ -640,6 +652,37 @@ final class StreamDecoder {
         return pos >= back ? ring[(int) (pos - back) & (ring.length - 1)] & 0xFF : 0;
     }
 
+    /** Copies {@code length} bytes from {@code distance} bytes back. */
+    private void copy(int distance, int length) throws IOException {
+        while (length > 0) {
+            if (pos >= fastLimit) {
+                put(ring[(int) (pos - distance) & (ring.length - 1)]);
+                length--;
+                continue;
+            }
+            int mask = ring.length - 1;
+            int dst = (int) pos & mask;
+            int src = (int) (pos - distance) & mask;
+            int n = (int) Math.min(Math.min(length, fastLimit - pos), Math.min(ring.length - dst, ring.length - src));
+            byte[] r = ring;
+            if (n < 16) {
+                for (int i = 0; i < n; i++) {
+                    r[dst + i] = r[src + i];
+                }
+            } else {
+                // When the regions overlap, the bytes repeat with period
+                // distance, so each chunk can be twice as long as the last.
+                for (int copied = 0; copied < n; ) {
+                    int chunk = Math.min(n - copied, distance + copied);
+                    System.arraycopy(r, src, r, dst + copied, chunk);
+                    copied += chunk;
+                }
+            }
+            pos += n;
+            length -= n;
+        }
+    }
+
     private void put(int b) throws IOException {
         if (pos == ring.length && ring.length < windowSize) {
             ring = Arrays.copyOf(ring, Math.min(ring.length * 2, windowSize));
@@ -651,6 +694,18 @@ final class StreamDecoder {
         }
         ring[(int) pos & (ring.length - 1)] = (byte) b;
         pos++;
+        updateFastLimit();
+    }
+
+    private void updateFastLimit() {
+        long limit = flushed + ring.length;
+        if (ring.length < windowSize) {
+            limit = Math.min(limit, ring.length);
+        }
+        if (maxOutputSize > 0) {
+            limit = Math.min(limit, maxOutputSize);
+        }
+        fastLimit = limit;
     }
 
     private void flush() throws IOException {
@@ -666,6 +721,7 @@ final class StreamDecoder {
             out.write(ring, 0, length - first);
         }
         flushed = pos;
+        updateFastLimit();
     }
 
     private static IOException formatError(String message) {

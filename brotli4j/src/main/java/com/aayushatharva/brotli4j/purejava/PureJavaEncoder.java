@@ -27,12 +27,13 @@ import java.io.OutputStream;
  * native library and works on any platform that runs Java 8 or later. Its
  * output is a standard brotli stream that any brotli decoder can read.
  *
- * <p>The encoder is deliberately simple: LZ77 matching with hash chains and
- * one prefix code per symbol category in each meta-block. It does not use
- * block splitting, context modeling or the static dictionary, so its output is
- * larger than that of the native encoder at the same quality, and it is
- * slower. Prefer {@link com.aayushatharva.brotli4j.encoder.Encoder} where
- * native libraries are available.
+ * <p>The encoder is deliberately simple: LZ77 matching with hash chains,
+ * literal context modeling (quality 4 and up), and one prefix code per symbol
+ * category otherwise. It does not use block splitting or the static
+ * dictionary, so at the highest qualities its output is larger than that of
+ * the native encoder. Prefer {@link com.aayushatharva.brotli4j.encoder.Encoder}
+ * where native libraries are available. For an {@link OutputStream} that
+ * compresses, see {@link PureJavaBrotliOutputStream}.
  *
  * <p>All methods are thread-safe; each call uses its own encoder state.
  */
@@ -115,7 +116,7 @@ public final class PureJavaEncoder {
         return new StreamEncoder(quality, lgwin, -1).compress(in, out);
     }
 
-    private static void checkParameters(int quality, int lgwin) {
+    static void checkParameters(int quality, int lgwin) {
         if (quality < 0 || quality > 11) {
             throw new IllegalArgumentException("quality must be between 0 and 11: " + quality);
         }

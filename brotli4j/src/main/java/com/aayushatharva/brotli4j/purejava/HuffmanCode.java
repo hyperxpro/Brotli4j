@@ -17,35 +17,37 @@
 package com.aayushatharva.brotli4j.purejava;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 /**
- * A canonical prefix code (RFC 7932 section 3.2).
- *
- * <p>Codes of up to {@value #ROOT_BITS} bits are decoded with a single table
- * lookup; longer codes fall back to bit-by-bit canonical decoding.
+ * A canonical prefix code (RFC 7932 section 3.2), decoded with a two-level
+ * lookup table: the first {@value #ROOT_BITS} bits index a root table, whose
+ * entries either hold a symbol or point to a second-level table for longer
+ * codes.
  */
 final class HuffmanCode {
     static final int MAX_LENGTH = 15;
     private static final int ROOT_BITS = 8;
     private static final int ROOT_SIZE = 1 << ROOT_BITS;
 
-    /** Symbol of a zero-length code, or -1. */
-    private final int singleSymbol;
-    /** Entries are {@code symbol << 4 | length}, or -1 for prefixes of longer codes. */
-    private final int[] root;
-    private final int[] count;
-    private final int[] sortedSymbols;
+    /**
+     * Entries are {@code value << 4 | bits}. In the root table, {@code bits}
+     * &lt;= {@value #ROOT_BITS} is a code length and {@code value} its symbol;
+     * a larger {@code bits} links to a second-level table at offset
+     * {@code value} with {@code bits - ROOT_BITS} index bits. Second-level
+     * entries hold a symbol and its code length minus {@value #ROOT_BITS}.
+     */
+    private final int[] table;
 
-    private HuffmanCode(int singleSymbol, int[] root, int[] count, int[] sortedSymbols) {
-        this.singleSymbol = singleSymbol;
-        this.root = root;
-        this.count = count;
-        this.sortedSymbols = sortedSymbols;
+    private HuffmanCode(int[] table) {
+        this.table = table;
     }
 
     /** A code with a single symbol, which takes no bits to encode. */
     static HuffmanCode single(int symbol) {
-        return new HuffmanCode(symbol, null, null, null);
+        int[] table = new int[ROOT_SIZE];
+        Arrays.fill(table, symbol << 4);
+        return new HuffmanCode(table);
     }
 
     /**
@@ -67,62 +69,80 @@ final class HuffmanCode {
             return single(lastSymbol);
         }
 
-        int[] offsets = new int[MAX_LENGTH + 2];
+        // Canonical codes, bit-reversed so that they match the bit reader's order.
+        int[] nextCode = new int[MAX_LENGTH + 1];
+        int code = 0;
         for (int len = 1; len <= MAX_LENGTH; len++) {
-            offsets[len + 1] = offsets[len] + count[len];
+            code = (code + count[len - 1]) << 1;
+            nextCode[len] = code;
         }
-        int[] sorted = new int[used];
+        int[] reversed = new int[alphabetSize];
+        int[] maxSubLength = new int[ROOT_SIZE];
         for (int symbol = 0; symbol < alphabetSize; symbol++) {
             int len = lengths[symbol];
             if (len != 0) {
-                sorted[offsets[len]++] = symbol;
+                int r = Integer.reverse(nextCode[len]++) >>> (32 - len);
+                reversed[symbol] = r;
+                if (len > ROOT_BITS) {
+                    int root = r & (ROOT_SIZE - 1);
+                    maxSubLength[root] = Math.max(maxSubLength[root], len - ROOT_BITS);
+                }
             }
         }
 
-        int[] root = new int[ROOT_SIZE];
-        java.util.Arrays.fill(root, -1);
-        int code = 0;
-        int index = 0;
-        for (int len = 1; len <= ROOT_BITS; len++) {
-            for (int i = 0; i < count[len]; i++) {
-                int reversed = Integer.reverse(code) >>> (32 - len);
-                int entry = (sorted[index++] << 4) | len;
-                for (int j = reversed; j < ROOT_SIZE; j += 1 << len) {
-                    root[j] = entry;
-                }
-                code++;
+        int size = ROOT_SIZE;
+        for (int root = 0; root < ROOT_SIZE; root++) {
+            if (maxSubLength[root] != 0) {
+                size += 1 << maxSubLength[root];
             }
-            code <<= 1;
         }
-        return new HuffmanCode(-1, root, count, sorted);
+        int[] table = new int[size];
+        int offset = ROOT_SIZE;
+        for (int root = 0; root < ROOT_SIZE; root++) {
+            if (maxSubLength[root] != 0) {
+                table[root] = (offset << 4) | (ROOT_BITS + maxSubLength[root]);
+                offset += 1 << maxSubLength[root];
+            }
+        }
+        for (int symbol = 0; symbol < alphabetSize; symbol++) {
+            int len = lengths[symbol];
+            if (len == 0) {
+                continue;
+            }
+            int r = reversed[symbol];
+            if (len <= ROOT_BITS) {
+                for (int j = r; j < ROOT_SIZE; j += 1 << len) {
+                    table[j] = (symbol << 4) | len;
+                }
+            } else {
+                int link = table[r & (ROOT_SIZE - 1)];
+                int base = link >>> 4;
+                int subSize = 1 << ((link & 0xF) - ROOT_BITS);
+                int subLength = len - ROOT_BITS;
+                for (int j = r >>> ROOT_BITS; j < subSize; j += 1 << subLength) {
+                    table[base + j] = (symbol << 4) | subLength;
+                }
+            }
+        }
+        return new HuffmanCode(table);
     }
 
     int read(BitReader br) throws IOException {
-        if (singleSymbol >= 0) {
-            return singleSymbol;
+        if (br.bitCount < MAX_LENGTH) {
+            br.fill(MAX_LENGTH);
         }
-        br.fill(MAX_LENGTH);
-        int bits = br.peek();
-        int entry = root[bits & (ROOT_SIZE - 1)];
-        if (entry >= 0) {
-            br.skip(entry & 0xF);
-            return entry >>> 4;
+        long bits = br.accumulator;
+        int entry = table[(int) bits & (ROOT_SIZE - 1)];
+        int n = entry & 0xF;
+        if (n > ROOT_BITS) {
+            entry = table[(entry >>> 4) + ((int) (bits >>> ROOT_BITS) & ((1 << (n - ROOT_BITS)) - 1))];
+            n = ROOT_BITS + (entry & 0xF);
         }
-        // Canonical decoding, one bit at a time.
-        int code = 0;
-        int first = 0;
-        int index = 0;
-        for (int len = 1; len <= MAX_LENGTH; len++) {
-            code |= (bits >>> (len - 1)) & 1;
-            int c = count[len];
-            if (code - first < c) {
-                br.skip(len);
-                return sortedSymbols[index + code - first];
-            }
-            index += c;
-            first = (first + c) << 1;
-            code <<= 1;
+        if (n > br.bitCount) {
+            throw new IOException("Truncated brotli stream");
         }
-        throw new IOException("Invalid brotli stream: bad prefix code");
+        br.accumulator = bits >>> n;
+        br.bitCount -= n;
+        return entry >>> 4;
     }
 }
