@@ -124,7 +124,7 @@ class PureJavaEncoderTest {
 
     @Test
     void outputDecodesWithNativeAndPureJavaDecoders() throws IOException {
-        int[] qualities = {0, 1, 2, 4, 6, 9, 11};
+        int[] qualities = {0, 1, 2, 4, 6, 9, 10, 11};
         int[] windows = {10, 16, 22, 24};
         for (byte[] input : inputs()) {
             for (int quality : qualities) {
@@ -168,6 +168,8 @@ class PureJavaEncoderTest {
 
         // The byte[] API splits input into the same blocks.
         assertDecodes(input, PureJavaEncoder.compress(input, 1, 24), "array");
+        // Cost-based parsing rewinds the hash chains for each block.
+        assertDecodes(input, PureJavaEncoder.compress(input, 10, 16), "array, quality 10");
     }
 
     @Test
@@ -186,6 +188,15 @@ class PureJavaEncoderTest {
         assertTrue(compressed.length < sampleText.length / 3,
                 "compressed " + compressed.length + " of " + sampleText.length
                         + " (native: " + nativeCompressed.length + ")");
+    }
+
+    @Test
+    void costBasedParsingCompressesBetter() throws IOException {
+        byte[] greedy = PureJavaEncoder.compress(sampleText, 9, 22);
+        byte[] costBased = PureJavaEncoder.compress(sampleText, 11, 22);
+        assertDecodes(sampleText, costBased, "quality 11");
+        assertTrue(costBased.length < greedy.length * 97 / 100,
+                costBased.length + " bytes at quality 11, " + greedy.length + " at quality 9");
     }
 
     @Test

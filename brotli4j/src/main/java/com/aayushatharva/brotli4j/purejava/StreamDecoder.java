@@ -270,6 +270,33 @@ final class StreamDecoder {
                 throw formatError("insert length exceeds meta-block length");
             }
             remaining -= insertLength;
+            if (blockLength[0] >= insertLength && pos + insertLength <= fastLimit) {
+                // No block switch, and room in the window: a tighter loop.
+                blockLength[0] -= insertLength;
+                byte[] window = ring;
+                int mask = window.length - 1;
+                int at = (int) pos;
+                if (numLiteralTrees == 1) {
+                    HuffmanCode code = literalCodes[0];
+                    for (int i = 0; i < insertLength; i++) {
+                        int literal = code.read(br);
+                        window[(at + i) & mask] = (byte) literal;
+                        p2 = p1;
+                        p1 = literal;
+                    }
+                } else {
+                    int mapOffset = literalType << 6;
+                    for (int i = 0; i < insertLength; i++) {
+                        int context = contextLookup[contextOffset + p1] | contextLookup[contextOffset + 256 + p2];
+                        int literal = literalCodes[literalContextMap[mapOffset + context]].read(br);
+                        window[(at + i) & mask] = (byte) literal;
+                        p2 = p1;
+                        p1 = literal;
+                    }
+                }
+                pos += insertLength;
+                insertLength = 0;
+            }
             for (int i = 0; i < insertLength; i++) {
                 if (blockLength[0] == 0) {
                     switchBlockType(0);

@@ -75,6 +75,13 @@ final class BitReader {
         if (bitCount >= n) {
             return;
         }
+        if (bitCount <= 32 && bufferLimit - bufferPos >= 4) {
+            long word = (buffer[bufferPos] & 0xFF) | (buffer[bufferPos + 1] & 0xFF) << 8
+                    | (buffer[bufferPos + 2] & 0xFF) << 16 | (long) (buffer[bufferPos + 3] & 0xFF) << 24;
+            accumulator |= word << bitCount;
+            bitCount += 32;
+            bufferPos += 4;
+        }
         while (bitCount <= 48) {
             if (bufferPos < bufferLimit) {
                 accumulator |= ((long) (buffer[bufferPos++] & 0xFF)) << bitCount;

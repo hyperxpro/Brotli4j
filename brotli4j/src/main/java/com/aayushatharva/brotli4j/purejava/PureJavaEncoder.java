@@ -27,10 +27,12 @@ import java.io.OutputStream;
  * native library and works on any platform that runs Java 8 or later. Its
  * output is a standard brotli stream that any brotli decoder can read.
  *
- * <p>The encoder is deliberately simple: LZ77 matching with hash chains,
- * and from quality 4 also literal context modeling and static dictionary
- * references. It does not use block splitting or optimal parsing, so at the
- * highest qualities its output is larger than that of the native encoder.
+ * <p>The encoder is deliberately simple: LZ77 matching with hash chains;
+ * from quality 4 also literal context modeling and static dictionary
+ * references; and at quality 10 and 11 a parse that chooses between literals
+ * and copies by estimated cost in bits. It does not use block splitting, so at
+ * the highest qualities its output is somewhat larger than that of the native
+ * encoder. Quality 10 and 11 are much slower than quality 9 and below.
  * Prefer {@link com.aayushatharva.brotli4j.encoder.Encoder} where native
  * libraries are available. For an {@link OutputStream} that compresses, see
  * {@link PureJavaBrotliOutputStream}.

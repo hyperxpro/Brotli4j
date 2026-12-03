@@ -26,7 +26,8 @@ import java.util.Arrays;
  * A simple brotli encoder: LZ77 with hash chains, literal context modeling
  * (from quality 4), and otherwise one prefix code per category for each
  * meta-block (no block splitting). From quality 4, it also uses static
- * dictionary references for common transforms.
+ * dictionary references for common transforms. At quality 10 and 11, a
+ * cost-based parse chooses between literals and copies.
  * Incompressible meta-blocks are stored uncompressed.
  */
 final class StreamEncoder {
@@ -66,6 +67,11 @@ final class StreamEncoder {
     private final int maxLiteralClusters;
     /** After {@code 1 << skipShift} positions without a match, the search starts skipping positions. */
     private final int skipShift;
+    /** Whether blocks are parsed by estimated cost, rather than greedily. */
+    private final boolean costBasedParsing;
+    /** Search depth and long-match threshold of the cost-based parser, which searches at every position. */
+    private final int optimalChain;
+    private final int optimalNice;
     /** Finds static dictionary references; {@code null} if not used. */
     private final DictionaryMatcher dictionary;
 
@@ -113,6 +119,9 @@ final class StreamEncoder {
         this.maxLiteralClusters = quality >= 9 ? 32 : 16;
         this.skipShift = quality <= 4 ? 6 : quality <= 9 ? 7 : 8;
         this.dictionary = quality >= 4 ? DictionaryMatcher.create() : null;
+        this.costBasedParsing = quality >= 10;
+        this.optimalChain = quality >= 11 ? 192 : 32;
+        this.optimalNice = quality >= 11 ? 258 : 96;
         int prevSize = Math.min(1 << windowBits, MAX_PREV_SIZE);
         if (expectedInputSize >= 0) {
             prevSize = Math.min(prevSize, Math.max(1 << 10, Integer.highestOneBit(Math.max(1, expectedInputSize)) << 1));
@@ -270,7 +279,24 @@ final class StreamEncoder {
     private void encodeBlock(int start, int end, boolean last, OutputStream out) throws IOException {
         int[] savedRb = distRb.clone();
         int savedRbIdx = distRbIdx;
-        findCommands(start, end);
+        if (!costBasedParsing) {
+            findCommands(start, end);
+        } else {
+            // A greedy parse gives the estimated symbol costs for the
+            // cost-based parse.
+            int[] savedHead = head.clone();
+            int[] savedPrev = prev.clone();
+            int savedNextToHash = nextToHash;
+            findCommands(start, end);
+            CostModel model = buildCostModel(start);
+            // Rewind the hash chains and distances to parse the block again.
+            System.arraycopy(savedHead, 0, head, 0, head.length);
+            System.arraycopy(savedPrev, 0, prev, 0, prev.length);
+            nextToHash = savedNextToHash;
+            System.arraycopy(savedRb, 0, distRb, 0, 4);
+            distRbIdx = savedRbIdx;
+            findCommandsOptimal(start, end, model);
+        }
 
         BitWriter compressed = pending.forkPending((end - start) / 2 + 64);
         writeCompressedMetaBlock(compressed, start, end, last);
@@ -532,15 +558,9 @@ final class StreamEncoder {
         return code;
     }
 
-    private void writeCompressedMetaBlock(BitWriter writer, int start, int end, boolean last) {
-        int[] commandHistogram = new int[NUM_COMMAND_SYMBOLS];
-        int[] distanceHistogram = new int[NUM_DISTANCE_SYMBOLS];
-        int[] commandSymbol = new int[numCommands];
-        int[] distanceSymbol = new int[numCommands];
-        int[] distanceExtraBits = new int[numCommands];
-        int[] distanceExtra = new int[numCommands];
-
-        LiteralContextModel literalModel = chooseLiteralModel(start);
+    /** Computes the command and distance symbols of the current commands, and their histograms. */
+    private void computeSymbols(int[] commandSymbol, int[] distanceSymbol, int[] distanceExtraBits,
+                                int[] distanceExtra, int[] commandHistogram, int[] distanceHistogram) {
         for (int k = 0; k < numCommands; k++) {
             int insertCode = lengthCode(Tables.INSERT_LENGTH_BASE, commandInsert[k]);
             int copyLength = commandCopy[k];
@@ -568,6 +588,18 @@ final class StreamEncoder {
                 distanceHistogram[distanceSymbol[k]]++;
             }
         }
+    }
+
+    private void writeCompressedMetaBlock(BitWriter writer, int start, int end, boolean last) {
+        int[] commandHistogram = new int[NUM_COMMAND_SYMBOLS];
+        int[] distanceHistogram = new int[NUM_DISTANCE_SYMBOLS];
+        int[] commandSymbol = new int[numCommands];
+        int[] distanceSymbol = new int[numCommands];
+        int[] distanceExtraBits = new int[numCommands];
+        int[] distanceExtra = new int[numCommands];
+        LiteralContextModel literalModel = chooseLiteralModel(start);
+        computeSymbols(commandSymbol, distanceSymbol, distanceExtraBits, distanceExtra,
+                commandHistogram, distanceHistogram);
 
         writeMetaBlockHeader(writer, end - start, last, false);
         writer.writeBits(3, 0); // NBLTYPESL, NBLTYPESI, NBLTYPESD = 1
@@ -680,5 +712,295 @@ final class StreamEncoder {
         writer.writeBits(1, 1);
         writer.writeBits(3, bits);
         writer.writeBits(bits, value - (1 << bits));
+    }
+
+    // ------------------------------------------------------ cost-based parsing
+
+    /** Positions per dynamic-programming run of the cost-based parser. */
+    private static final int OPTIMAL_CHUNK = 1 << 16;
+    private static final int MAX_MATCHES = 64;
+    private static final int[] COPY_CODE = new int[512];
+
+    static {
+        for (int len = 2; len < COPY_CODE.length; len++) {
+            COPY_CODE[len] = lengthCode(Tables.COPY_LENGTH_BASE, len);
+        }
+    }
+
+    /** Estimated cost in bits of each symbol, from the histograms of a previous parse. */
+    private static final class CostModel {
+        int mode;
+        int[] contextMap;
+        float[][] literal;
+        /** Cost of each literal for a single prefix code; {@code null} with context modeling. */
+        float[] singleLiteral;
+        final float[] command = new float[NUM_COMMAND_SYMBOLS];
+        final float[] distance = new float[NUM_DISTANCE_SYMBOLS];
+    }
+
+    private static void costs(int[] histogram, float[] result) {
+        long total = 0;
+        for (int c : histogram) {
+            total += c;
+        }
+        double log2Total = Math.log(Math.max(total, 1)) / Math.log(2);
+        for (int s = 0; s < histogram.length; s++) {
+            double cost = histogram[s] == 0 ? log2Total + 2
+                    : log2Total - Math.log(histogram[s]) / Math.log(2);
+            result[s] = (float) Math.min(Math.max(cost, 0.5), 16);
+        }
+    }
+
+    private CostModel buildCostModel(int start) {
+        CostModel model = new CostModel();
+        LiteralContextModel literalModel = chooseLiteralModel(start);
+        model.mode = literalModel.mode;
+        model.contextMap = literalModel.contextMap;
+        model.literal = new float[literalModel.numClusters][NUM_LITERAL_SYMBOLS];
+        for (int i = 0; i < literalModel.numClusters; i++) {
+            costs(literalModel.histograms[i], model.literal[i]);
+        }
+        if (literalModel.numClusters == 1) {
+            model.singleLiteral = model.literal[0];
+        }
+        int[] commandHistogram = new int[NUM_COMMAND_SYMBOLS];
+        int[] distanceHistogram = new int[NUM_DISTANCE_SYMBOLS];
+        computeSymbols(new int[numCommands], new int[numCommands], new int[numCommands], new int[numCommands],
+                commandHistogram, distanceHistogram);
+        costs(commandHistogram, model.command);
+        costs(distanceHistogram, model.distance);
+        return model;
+    }
+
+    // Dynamic-programming state, per position of the current run: the
+    // cheapest cost to get there, the literals since the last copy, the last
+    // four distances (most recent first), and the step that got there.
+    private float[] nodeCost = new float[0];
+    private int[] nodeInsert;
+    private int[] nodeRing;
+    private int[] nodeLength;
+    private int[] nodeCopyLength;
+    private int[] nodeDistance;
+    private boolean[] nodeDictionary;
+    private final int[] matchLengths = new int[MAX_MATCHES];
+    private final int[] matchDistances = new int[MAX_MATCHES];
+
+    /** Like {@link #findCommands}, but chooses the parse with the lowest estimated cost. */
+    private void findCommandsOptimal(int start, int end, CostModel model) {
+        numCommands = 0;
+        if (nodeCost.length < OPTIMAL_CHUNK + 1) {
+            int n = OPTIMAL_CHUNK + 1;
+            nodeCost = new float[n];
+            nodeInsert = new int[n];
+            nodeRing = new int[4 * n];
+            nodeLength = new int[n];
+            nodeCopyLength = new int[n];
+            nodeDistance = new int[n];
+            nodeDictionary = new boolean[n];
+        }
+        int literalStart = start;
+        int[] steps = new int[OPTIMAL_CHUNK + 1];
+        for (int s = start; s < end; ) {
+            int e = Math.min(s + OPTIMAL_CHUNK, end);
+            int n = e - s;
+            Arrays.fill(nodeCost, 0, n + 1, Float.MAX_VALUE);
+            nodeCost[0] = 0;
+            nodeInsert[0] = s - literalStart;
+            for (int c = 0; c < 4; c++) {
+                nodeRing[c] = distRb[(distRbIdx - 1 - c) & 3];
+            }
+            int skipTo = 0;
+            for (int j = 0; j < n; j++) {
+                int i = s + j;
+                hashUpTo(i, end);
+                float cost = nodeCost[j];
+                float literalCost = cost + literalCost(model, i);
+                if (literalCost < nodeCost[j + 1]) {
+                    nodeCost[j + 1] = literalCost;
+                    nodeInsert[j + 1] = nodeInsert[j] + 1;
+                    System.arraycopy(nodeRing, 4 * j, nodeRing, 4 * (j + 1), 4);
+                    nodeLength[j + 1] = 0;
+                }
+                int maxLength = e - i;
+                if (j < skipTo || maxLength < MIN_MATCH) {
+                    continue;
+                }
+                int maxDistance = (int) Math.min(rebased + base + i, maxBackwardDistance);
+                for (int c = 0; c < 4; c++) {
+                    int d = nodeRing[4 * j + c];
+                    if (d <= maxDistance && i - d >= 0) {
+                        int len = matchLength(i - d, i, Math.min(maxLength, optimalNice));
+                        if (len >= MIN_MATCH) {
+                            relax(model, j, MIN_MATCH, len, d, false, 0);
+                        }
+                    }
+                }
+                int count = collectMatches(i, maxLength, maxDistance);
+                int previous = MIN_MATCH - 1;
+                for (int m = 0; m < count; m++) {
+                    int len = matchLengths[m];
+                    if (len >= optimalNice) {
+                        // Take long matches whole, to bound the work.
+                        relax(model, j, len, len, matchDistances[m], false, 0);
+                        skipTo = j + len;
+                    } else {
+                        relax(model, j, previous + 1, len, matchDistances[m], false, 0);
+                    }
+                    previous = len;
+                }
+                if (dictionary != null && dictionary.find(buffer, i, e, MIN_MATCH)) {
+                    relax(model, j, dictionary.outputLength, dictionary.outputLength,
+                            maxDistance + 1 + dictionary.address, true, dictionary.copyLength);
+                }
+            }
+
+            // Walk back from the end of the run, then emit the commands in order.
+            int numSteps = 0;
+            for (int k = n; k > 0; ) {
+                steps[numSteps++] = k;
+                k -= nodeLength[k] == 0 ? 1 : nodeLength[k];
+            }
+            int position = s;
+            while (numSteps > 0) {
+                int k = steps[--numSteps];
+                int length = nodeLength[k];
+                if (length == 0) {
+                    position++;
+                } else {
+                    addCommand(position - literalStart, length, nodeCopyLength[k], nodeDistance[k], nodeDictionary[k]);
+                    position += length;
+                    literalStart = position;
+                }
+            }
+            s = e;
+        }
+        if (literalStart < end) {
+            addCommand(end - literalStart, 0, 0, 0, false);
+        }
+    }
+
+    private float literalCost(CostModel model, int i) {
+        int literal = buffer[i] & 0xFF;
+        if (model.singleLiteral != null) {
+            return model.singleLiteral[literal];
+        }
+        int context = LiteralContextModel.context(model.mode, byteAt(i - 1), byteAt(i - 2));
+        return model.literal[model.contextMap[context]][literal];
+    }
+
+    /**
+     * Considers copies of {@code minLength} to {@code maxLength} bytes at
+     * {@code distance} from node {@code j}. A dictionary reference has a
+     * single length, and its own copy length.
+     */
+    private void relax(CostModel model, int j, int minLength, int maxLength, int distance, boolean isDictionary,
+                       int dictionaryCopyLength) {
+        int ring = 4 * j;
+        int distanceCode = isDictionary ? 16 : shortDistanceCode(distance, nodeRing[ring], nodeRing[ring + 1],
+                nodeRing[ring + 2], nodeRing[ring + 3]);
+        float distanceCost;
+        if (distanceCode < 16) {
+            distanceCost = model.distance[distanceCode];
+        } else {
+            int x = distance + 3;
+            int bits = log2Floor(x) - 1;
+            distanceCost = model.distance[16 + 2 * (bits - 1) + ((x >>> bits) & 1)] + bits;
+        }
+        int insertCode = lengthCode(Tables.INSERT_LENGTH_BASE, nodeInsert[j]);
+        float base = nodeCost[j] + Tables.INSERT_LENGTH_EXTRA[insertCode];
+        for (int len = minLength; len <= maxLength; len++) {
+            int copyLength = isDictionary ? dictionaryCopyLength : len;
+            int copyCode = copyLength < COPY_CODE.length ? COPY_CODE[copyLength]
+                    : lengthCode(Tables.COPY_LENGTH_BASE, copyLength);
+            boolean implicit = distanceCode == 0 && insertCode < 8 && copyCode < 16;
+            int cell = implicit ? copyCode >> 3 : EXPLICIT_CELL[insertCode >> 3][copyCode >> 3];
+            int symbol = (cell << 6) | ((insertCode & 7) << 3) | (copyCode & 7);
+            float cost = base + model.command[symbol] + Tables.COPY_LENGTH_EXTRA[copyCode]
+                    + (implicit ? 0 : distanceCost);
+            int target = j + len;
+            if (cost < nodeCost[target]) {
+                nodeCost[target] = cost;
+                nodeInsert[target] = 0;
+                int t = 4 * target;
+                if (isDictionary || distanceCode == 0) {
+                    System.arraycopy(nodeRing, ring, nodeRing, t, 4);
+                } else {
+                    nodeRing[t] = distance;
+                    nodeRing[t + 1] = nodeRing[ring];
+                    nodeRing[t + 2] = nodeRing[ring + 1];
+                    nodeRing[t + 3] = nodeRing[ring + 2];
+                }
+                nodeLength[target] = len;
+                nodeCopyLength[target] = copyLength;
+                nodeDistance[target] = distance;
+                nodeDictionary[target] = isDictionary;
+            }
+        }
+    }
+
+    /**
+     * Collects matches at {@code i} from the hash chain, in order of
+     * increasing length; each is the closest match of its length.
+     */
+    private int collectMatches(int i, int maxLength, int maxDistance) {
+        int count = 0;
+        int bestLength = MIN_MATCH - 1;
+        int position = base + i;
+        int candidate = head[hash(i)];
+        for (int chain = optimalChain; candidate >= 0 && chain > 0 && count < MAX_MATCHES; chain--) {
+            int d = position - candidate;
+            if (d <= 0 || d > maxDistance) {
+                break;
+            }
+            int ci = candidate - base;
+            if (ci < 0) {
+                break;
+            }
+            if (buffer[ci + bestLength] == buffer[i + bestLength] || bestLength >= maxLength) {
+                int len = matchLength(ci, i, maxLength);
+                if (len > bestLength) {
+                    bestLength = len;
+                    matchLengths[count] = len;
+                    matchDistances[count++] = d;
+                    if (len >= optimalNice || len == maxLength) {
+                        break;
+                    }
+                }
+            }
+            if (d >= prev.length) {
+                break;
+            }
+            int next = prev[candidate & prevMask];
+            if (next >= candidate) {
+                break;
+            }
+            candidate = next;
+        }
+        return count;
+    }
+
+    /** {@link #shortDistanceCode(int)} for the last distances {@code r0} (most recent) to {@code r3}. */
+    private static int shortDistanceCode(int distance, int r0, int r1, int r2, int r3) {
+        if (distance == r0) {
+            return 0;
+        }
+        if (distance == r1) {
+            return 1;
+        }
+        if (distance == r2) {
+            return 2;
+        }
+        if (distance == r3) {
+            return 3;
+        }
+        int delta = distance - r0;
+        if (delta >= -3 && delta <= 3) {
+            return delta < 0 ? 4 + 2 * (-delta - 1) : 5 + 2 * (delta - 1);
+        }
+        delta = distance - r1;
+        if (delta >= -3 && delta <= 3 && delta != 0) {
+            return delta < 0 ? 10 + 2 * (-delta - 1) : 11 + 2 * (delta - 1);
+        }
+        return 16;
     }
 }
