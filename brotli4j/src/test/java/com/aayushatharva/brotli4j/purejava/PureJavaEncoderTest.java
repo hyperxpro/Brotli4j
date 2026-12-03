@@ -200,6 +200,65 @@ class PureJavaEncoderTest {
     }
 
     @Test
+    void splitsSymbolsIntoBlockTypes() {
+        // Random symbols, alternately from the first and second half of the alphabet.
+        Random random = new Random(11);
+        int stretch = 5000;
+        int[] symbols = new int[8 * stretch];
+        for (int i = 0; i < symbols.length; i++) {
+            symbols[i] = (i / stretch % 2) * 13 + random.nextInt(13);
+        }
+        BlockSplitter split = BlockSplitter.split(symbols, symbols.length, 26, 544, 100, 70, 28.1, 10);
+        assertEquals(2, split.numTypes);
+        int wrong = 0;
+        for (int i = 0; i < symbols.length; i++) {
+            if (split.types[i] != i / stretch % 2) {
+                wrong++;
+            }
+        }
+        assertTrue(wrong < symbols.length / 100, wrong + " symbols in the wrong block");
+    }
+
+    @Test
+    void blockSplittingOnMixedContent() throws IOException {
+        // Stretches of differently distributed data, so that literals,
+        // commands and distances all get several block types.
+        Random random = new Random(11);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (int part = 0; part < 24; part++) {
+            switch (part % 3) {
+                case 0:
+                    out.write(sampleText, part * 2000, 10_000);
+                    break;
+                case 1:
+                    for (int i = 0; i < 10_000; i++) {
+                        out.write(random.nextInt(4) == 0 ? random.nextInt(256) : 'a' + random.nextInt(3));
+                    }
+                    break;
+                default:
+                    for (int i = 0; i < 2_000; i++) {
+                        out.write(i % 7 == 0 ? random.nextInt(256) : out.size() % 251);
+                        out.write(random.nextInt(16));
+                    }
+                    break;
+            }
+        }
+        byte[] input = out.toByteArray();
+        boolean split = false;
+        for (int quality : new int[]{10, 11}) {
+            byte[] compressed = PureJavaEncoder.compress(input, quality, 22);
+            assertDecodes(input, compressed, "mixed content, quality " + quality);
+            StreamDecoder decoder = new StreamDecoder(new BitReader(compressed, 0, compressed.length),
+                    new ByteArrayOutputStream(), 0, false);
+            decoder.decodeNext();
+            for (int category = 0; category < 3; category++) {
+                split |= decoder.numBlockTypes[category] > 1;
+            }
+        }
+        assertTrue(split, "no block types");
+    }
+
+    @Test
     void usesStaticDictionary() throws IOException {
         // Short text without repeats: only the static dictionary can compress it much.
         byte[] text = ("The International Conference on Information Technology took place in "

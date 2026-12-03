@@ -16,12 +16,16 @@
  */
 package com.aayushatharva.brotli4j.purejava;
 
+import java.util.Arrays;
+
 /**
  * Chooses how literals are split between prefix codes (RFC 7932 section 7):
  * a context mode, and a context map that groups the 64 literal contexts
  * into clusters that share a prefix code.
  */
 final class LiteralContextModel {
+    /** The most prefix codes for literals in a meta-block. */
+    private static final int MAX_CLUSTERS = 256;
     static final int NUM_CONTEXTS = 64;
     private static final int NUM_MODES = 4;
     private static final int NUM_SYMBOLS = 256;
@@ -50,9 +54,9 @@ final class LiteralContextModel {
         return Tables.CONTEXT_LOOKUP[(mode << 9) + p1] | Tables.CONTEXT_LOOKUP[(mode << 9) + 256 + p2];
     }
 
-    /** A model with a single prefix code for all literals. */
-    static LiteralContextModel single(int[] histogram) {
-        return new LiteralContextModel(0, new int[NUM_CONTEXTS], 1, new int[][]{histogram});
+    /** A model with a single prefix code for all literals, of {@code numTypes} block types. */
+    static LiteralContextModel single(int[] histogram, int numTypes) {
+        return new LiteralContextModel(0, new int[NUM_CONTEXTS * numTypes], 1, new int[][]{histogram});
     }
 
     /**
@@ -61,11 +65,13 @@ final class LiteralContextModel {
      * @param literals    the literal bytes of the meta-block, in order
      * @param previous1   for each literal, the byte before it
      * @param previous2   for each literal, the byte two before it
+     * @param types       for each literal, its block type; {@code null} for one type
+     * @param numTypes    number of block types
      * @param count       number of literals
-     * @param maxClusters upper bound on the number of prefix codes
+     * @param maxClusters upper bound on the number of prefix codes per block type
      */
-    static LiteralContextModel choose(byte[] literals, byte[] previous1, byte[] previous2, int count,
-                                      int maxClusters) {
+    static LiteralContextModel choose(byte[] literals, byte[] previous1, byte[] previous2, int[] types,
+                                      int numTypes, int count, int maxClusters) {
         int[] total = new int[NUM_SYMBOLS];
         for (int i = 0; i < count; i++) {
             total[literals[i] & 0xFF]++;
@@ -76,9 +82,13 @@ final class LiteralContextModel {
         int[][] bestHistograms = null;
         double bestEntropy = Double.MAX_VALUE;
         for (int mode = 0; mode < NUM_MODES; mode++) {
-            int[][] histograms = new int[NUM_CONTEXTS][NUM_SYMBOLS];
+            int[][] histograms = new int[NUM_CONTEXTS * numTypes][NUM_SYMBOLS];
             for (int i = 0; i < count; i++) {
-                histograms[context(mode, previous1[i] & 0xFF, previous2[i] & 0xFF)][literals[i] & 0xFF]++;
+                int context = context(mode, previous1[i] & 0xFF, previous2[i] & 0xFF);
+                if (types != null) {
+                    context += types[i] * NUM_CONTEXTS;
+                }
+                histograms[context][literals[i] & 0xFF]++;
             }
             double entropy = 0;
             for (int[] histogram : histograms) {
@@ -90,38 +100,71 @@ final class LiteralContextModel {
                 bestHistograms = histograms;
             }
         }
-        LiteralContextModel model = cluster(bestMode, bestHistograms, maxClusters);
-        double modelCost = NUM_CONTEXTS * MAP_ENTRY_COST;
-        for (int[] histogram : model.histograms) {
-            modelCost += cost(histogram);
+
+        // Cluster the contexts of each block type, then the clusters of all types.
+        int[] contextMap = new int[NUM_CONTEXTS * numTypes];
+        int[][] clusters = new int[NUM_CONTEXTS * numTypes][];
+        int n = 0;
+        for (int t = 0; t < numTypes; t++) {
+            int[][] histograms = Arrays.copyOfRange(bestHistograms, t * NUM_CONTEXTS, (t + 1) * NUM_CONTEXTS);
+            int[] map = new int[NUM_CONTEXTS];
+            int[][] result = cluster(histograms, maxClusters, map);
+            for (int c = 0; c < NUM_CONTEXTS; c++) {
+                contextMap[t * NUM_CONTEXTS + c] = n + map[c];
+            }
+            for (int[] histogram : result) {
+                clusters[n++] = histogram;
+            }
         }
-        return modelCost < cost(total) ? model : single(total);
+        int numClusters = n;
+        if (numTypes > 1) {
+            int[] map = new int[n];
+            clusters = cluster(Arrays.copyOf(clusters, n), MAX_CLUSTERS, map);
+            numClusters = clusters.length;
+            for (int c = 0; c < contextMap.length; c++) {
+                contextMap[c] = map[contextMap[c]];
+            }
+        }
+        LiteralContextModel model = new LiteralContextModel(bestMode, contextMap, numClusters,
+                Arrays.copyOf(clusters, numClusters));
+        double modelCost = contextMap.length * MAP_ENTRY_COST;
+        for (int i = 0; i < numClusters; i++) {
+            modelCost += cost(clusters[i]);
+        }
+        return modelCost < cost(total) ? model : single(total, numTypes);
     }
 
-    /** Greedily merges the pair of clusters whose merge saves the most bits. */
-    private static LiteralContextModel cluster(int mode, int[][] contextHistograms, int maxClusters) {
+    /**
+     * Greedily merges the pair of histograms whose merge saves the most bits,
+     * until no merge saves bits and at most {@code maxClusters} remain.
+     * Returns the cluster histograms, and sets {@code map[i]} to the cluster
+     * of histogram {@code i} (0 for an empty one).
+     */
+    private static int[][] cluster(int[][] input, int maxClusters, int[] map) {
+        int count = input.length;
         int n = 0;
-        int[][] clusters = new int[NUM_CONTEXTS][];
-        int[] owner = new int[NUM_CONTEXTS]; // context -> cluster index, or -1 if empty
-        for (int c = 0; c < NUM_CONTEXTS; c++) {
+        int[][] clusters = new int[count][];
+        int[] owner = new int[count]; // input -> cluster index, or -1 if empty
+        for (int c = 0; c < count; c++) {
             owner[c] = -1;
-            for (int v : contextHistograms[c]) {
+            for (int v : input[c]) {
                 if (v != 0) {
                     owner[c] = n;
-                    clusters[n++] = contextHistograms[c];
+                    clusters[n++] = input[c];
                     break;
                 }
             }
         }
         if (n == 0) {
-            return single(new int[NUM_SYMBOLS]);
+            Arrays.fill(map, 0);
+            return new int[][]{new int[NUM_SYMBOLS]};
         }
         double[] costs = new double[n];
         for (int i = 0; i < n; i++) {
             costs[i] = cost(clusters[i]);
         }
         boolean[] alive = new boolean[n];
-        java.util.Arrays.fill(alive, true);
+        Arrays.fill(alive, true);
         double[][] delta = new double[n][n];
         for (int i = 0; i < n; i++) {
             for (int j = i + 1; j < n; j++) {
@@ -141,9 +184,10 @@ final class LiteralContextModel {
                 if (!alive[i]) {
                     continue;
                 }
+                double[] row = delta[i];
                 for (int j = i + 1; j < n; j++) {
-                    if (alive[j] && delta[i][j] < bestDelta) {
-                        bestDelta = delta[i][j];
+                    if (alive[j] && row[j] < bestDelta) {
+                        bestDelta = row[j];
                         bestI = i;
                         bestJ = j;
                     }
@@ -173,7 +217,7 @@ final class LiteralContextModel {
             }
         }
 
-        // Number the surviving clusters and build the context map.
+        // Number the surviving clusters and map the inputs to them.
         int[] id = new int[n];
         int numClusters = 0;
         int[][] histograms = new int[aliveCount][];
@@ -183,28 +227,26 @@ final class LiteralContextModel {
                 histograms[numClusters++] = clusters[i];
             }
         }
-        int[] contextMap = new int[NUM_CONTEXTS];
-        for (int c = 0; c < NUM_CONTEXTS; c++) {
+        for (int c = 0; c < count; c++) {
             int cluster = owner[c];
             if (cluster < 0) {
-                contextMap[c] = 0;
+                map[c] = 0;
                 continue;
             }
             while (mergedInto[cluster] != cluster) {
                 cluster = mergedInto[cluster];
             }
-            contextMap[c] = id[cluster];
+            map[c] = id[cluster];
         }
-        return new LiteralContextModel(mode, contextMap, numClusters, histograms);
+        return histograms;
     }
 
-    private static double mergeDelta(int[][] clusters, double[] costs, int a, int b) {
-        int[] x = clusters[a];
-        int[] y = clusters[b];
+    /** Estimated bits to encode the sum of two histograms with one prefix code. */
+    static double mergedCost(int[] x, int[] y) {
         long total = 0;
         double sum = 0;
         int used = 0;
-        for (int s = 0; s < NUM_SYMBOLS; s++) {
+        for (int s = 0; s < x.length; s++) {
             int c = x[s] + y[s];
             if (c != 0) {
                 total += c;
@@ -212,8 +254,11 @@ final class LiteralContextModel {
                 used++;
             }
         }
-        double merged = cLog2c(total) - sum + CODE_BASE_COST + CODE_SYMBOL_COST * used;
-        return merged - costs[a] - costs[b];
+        return total == 0 ? 0 : cLog2c(total) - sum + CODE_BASE_COST + CODE_SYMBOL_COST * used;
+    }
+
+    private static double mergeDelta(int[][] clusters, double[] costs, int a, int b) {
+        return mergedCost(clusters[a], clusters[b]) - costs[a] - costs[b];
     }
 
     /** Estimated bits to encode a histogram with its own prefix code. */

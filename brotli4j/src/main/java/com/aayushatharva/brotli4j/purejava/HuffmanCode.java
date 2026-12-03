@@ -27,8 +27,8 @@ import java.util.Arrays;
  */
 final class HuffmanCode {
     static final int MAX_LENGTH = 15;
-    private static final int ROOT_BITS = 8;
-    private static final int ROOT_SIZE = 1 << ROOT_BITS;
+    static final int ROOT_BITS = 8;
+    static final int ROOT_SIZE = 1 << ROOT_BITS;
 
     /**
      * Entries are {@code value << 4 | bits}. In the root table, {@code bits}
@@ -37,7 +37,7 @@ final class HuffmanCode {
      * {@code value} with {@code bits - ROOT_BITS} index bits. Second-level
      * entries hold a symbol and its code length minus {@value #ROOT_BITS}.
      */
-    private final int[] table;
+    final int[] table;
 
     private HuffmanCode(int[] table) {
         this.table = table;

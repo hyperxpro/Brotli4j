@@ -23,11 +23,11 @@ import java.io.OutputStream;
 import java.util.Arrays;
 
 /**
- * A simple brotli encoder: LZ77 with hash chains, literal context modeling
- * (from quality 4), and otherwise one prefix code per category for each
- * meta-block (no block splitting). From quality 4, it also uses static
- * dictionary references for common transforms. At quality 10 and 11, a
- * cost-based parse chooses between literals and copies.
+ * A brotli encoder: LZ77 with hash chains, and literal context modeling
+ * (from quality 4). From quality 4, it also uses static dictionary
+ * references for common transforms. At quality 10 and 11, a cost-based parse
+ * chooses between literals and copies, and meta-blocks are split into block
+ * types with their own prefix codes when that is smaller.
  * Incompressible meta-blocks are stored uncompressed.
  */
 final class StreamEncoder {
@@ -37,6 +37,7 @@ final class StreamEncoder {
     private static final int MIN_MATCH = 4;
     private static final int HASH_BITS = 16;
     private static final int MAX_PREV_SIZE = 1 << 20;
+    private static final int MAX_OPTIMAL_PREV_SIZE = 1 << 24;
     private static final int WINDOW_GAP = 16;
     private static final int NUM_LITERAL_SYMBOLS = 256;
     private static final int NUM_COMMAND_SYMBOLS = 704;
@@ -58,7 +59,8 @@ final class StreamEncoder {
 
     private final int windowBits;
     private final int maxBackwardDistance;
-    private final int maxChain;
+    /** Search depth of the greedy parser; lowered for the cost-based parser's first pass. */
+    private int maxChain;
     private final int niceLength;
     private final boolean lazy;
     private final boolean hashInsideMatches;
@@ -69,8 +71,13 @@ final class StreamEncoder {
     private final int skipShift;
     /** Whether blocks are parsed by estimated cost, rather than greedily. */
     private final boolean costBasedParsing;
+    /** Whether meta-blocks are split into blocks with their own prefix codes. */
+    private final boolean blockSplitting;
+    private final int splitIterations;
     /** Search depth and long-match threshold of the cost-based parser, which searches at every position. */
     private final int optimalChain;
+    /** Search depth of the greedy pass that gives the cost-based parser its symbol costs. */
+    private final int prepassChain;
     private final int optimalNice;
     /** Finds static dictionary references; {@code null} if not used. */
     private final DictionaryMatcher dictionary;
@@ -120,9 +127,13 @@ final class StreamEncoder {
         this.skipShift = quality <= 4 ? 6 : quality <= 9 ? 7 : 8;
         this.dictionary = quality >= 4 ? DictionaryMatcher.create() : null;
         this.costBasedParsing = quality >= 10;
+        this.blockSplitting = quality >= 10;
+        this.splitIterations = quality >= 11 ? 10 : 3;
         this.optimalChain = quality >= 11 ? 192 : 32;
+        this.prepassChain = quality >= 11 ? maxChain : 16;
         this.optimalNice = quality >= 11 ? 258 : 96;
-        int prevSize = Math.min(1 << windowBits, MAX_PREV_SIZE);
+        // The cost-based parser searches the whole window; the greedy parser does not search deep enough to need it.
+        int prevSize = Math.min(1 << windowBits, costBasedParsing ? MAX_OPTIMAL_PREV_SIZE : MAX_PREV_SIZE);
         if (expectedInputSize >= 0) {
             prevSize = Math.min(prevSize, Math.max(1 << 10, Integer.highestOneBit(Math.max(1, expectedInputSize)) << 1));
         }
@@ -276,6 +287,10 @@ final class StreamEncoder {
         rebased += delta;
     }
 
+    /** Copies of the hash chains, kept between blocks to avoid reallocating them. */
+    private int[] savedHead;
+    private int[] savedPrev;
+
     private void encodeBlock(int start, int end, boolean last, OutputStream out) throws IOException {
         int[] savedRb = distRb.clone();
         int savedRbIdx = distRbIdx;
@@ -284,10 +299,17 @@ final class StreamEncoder {
         } else {
             // A greedy parse gives the estimated symbol costs for the
             // cost-based parse.
-            int[] savedHead = head.clone();
-            int[] savedPrev = prev.clone();
+            if (savedHead == null) {
+                savedHead = new int[head.length];
+                savedPrev = new int[prev.length];
+            }
+            System.arraycopy(head, 0, savedHead, 0, head.length);
+            System.arraycopy(prev, 0, savedPrev, 0, prev.length);
             int savedNextToHash = nextToHash;
+            int chain = maxChain;
+            maxChain = prepassChain;
             findCommands(start, end);
+            maxChain = chain;
             CostModel model = buildCostModel(start);
             // Rewind the hash chains and distances to parse the block again.
             System.arraycopy(savedHead, 0, head, 0, head.length);
@@ -299,7 +321,14 @@ final class StreamEncoder {
         }
 
         BitWriter compressed = pending.forkPending((end - start) / 2 + 64);
-        writeCompressedMetaBlock(compressed, start, end, last);
+        writeCompressedMetaBlock(compressed, start, end, last, false);
+        if (blockSplitting) {
+            BitWriter split = pending.forkPending((end - start) / 2 + 64);
+            writeCompressedMetaBlock(split, start, end, last, true);
+            if (split.bitLength() < compressed.bitLength()) {
+                compressed = split;
+            }
+        }
         long rawBits = (end - start + 6) * 8L;
         BitWriter result = compressed;
         if (compressed.bitLength() > rawBits) {
@@ -590,23 +619,54 @@ final class StreamEncoder {
         }
     }
 
-    private void writeCompressedMetaBlock(BitWriter writer, int start, int end, boolean last) {
+    private void writeCompressedMetaBlock(BitWriter writer, int start, int end, boolean last, boolean split) {
         int[] commandHistogram = new int[NUM_COMMAND_SYMBOLS];
         int[] distanceHistogram = new int[NUM_DISTANCE_SYMBOLS];
         int[] commandSymbol = new int[numCommands];
         int[] distanceSymbol = new int[numCommands];
         int[] distanceExtraBits = new int[numCommands];
         int[] distanceExtra = new int[numCommands];
-        LiteralContextModel literalModel = chooseLiteralModel(start);
+        LiteralContextModel literalModel = chooseLiteralModel(start, split);
+        BlockSwitches literalBlocks = new BlockSwitches(literalSplit);
         computeSymbols(commandSymbol, distanceSymbol, distanceExtraBits, distanceExtra,
                 commandHistogram, distanceHistogram);
 
+        // Split the commands and the explicit distances into block types too.
+        int numDistances = 0;
+        int[] distances = new int[numCommands];
+        for (int k = 0; k < numCommands; k++) {
+            if (distanceSymbol[k] >= 0) {
+                distances[numDistances++] = distanceSymbol[k];
+            }
+        }
+        BlockSplitter commandSplit = split
+                ? BlockSplitter.split(commandSymbol, numCommands, NUM_COMMAND_SYMBOLS, 530, 50, 40, 13.5,
+                        splitIterations)
+                : BlockSplitter.single(numCommands);
+        BlockSplitter distanceSplit = split
+                ? BlockSplitter.split(distances, numDistances, NUM_DISTANCE_SYMBOLS, 544, 50, 40, 14.6,
+                        splitIterations)
+                : BlockSplitter.single(numDistances);
+        int[][] commandHistograms = typeHistograms(commandSplit, commandSymbol, NUM_COMMAND_SYMBOLS);
+        int[][] distanceHistograms = typeHistograms(distanceSplit, distances, NUM_DISTANCE_SYMBOLS);
+        BlockSwitches commandBlocks = new BlockSwitches(commandSplit);
+        BlockSwitches distanceBlocks = new BlockSwitches(distanceSplit);
+
         writeMetaBlockHeader(writer, end - start, last, false);
-        writer.writeBits(3, 0); // NBLTYPESL, NBLTYPESI, NBLTYPESD = 1
+        literalBlocks.writeHeader(writer);
+        commandBlocks.writeHeader(writer);
+        distanceBlocks.writeHeader(writer);
         writer.writeBits(6, 0); // NPOSTFIX = 0, NDIRECT = 0
-        writer.writeBits(2, literalModel.mode); // context mode of the literal block type
+        for (int t = 0; t < literalSplit.numTypes; t++) {
+            writer.writeBits(2, literalModel.mode); // context mode of each literal block type
+        }
         writeContextMap(writer, literalModel.contextMap, literalModel.numClusters);
-        writer.writeBits(1, 0); // NTREESD = 1
+        // Each distance block type has its own prefix code.
+        int[] distanceContextMap = new int[4 * distanceSplit.numTypes];
+        for (int c = 0; c < distanceContextMap.length; c++) {
+            distanceContextMap[c] = c >> 2;
+        }
+        writeContextMap(writer, distanceContextMap, distanceSplit.numTypes);
         PrefixCode[] literalCodes = new PrefixCode[literalModel.numClusters];
         for (int i = 0; i < literalCodes.length; i++) {
             literalCodes[i] = PrefixCode.buildAndWrite(writer, literalModel.histograms[i], NUM_LITERAL_SYMBOLS);
@@ -615,13 +675,20 @@ final class StreamEncoder {
         PrefixCode singleLiteralCode = literalCodes.length == 1 ? literalCodes[0] : null;
         int[] contextMap = literalModel.contextMap;
         int mode = literalModel.mode;
-        PrefixCode commandCode = PrefixCode.buildAndWrite(writer, commandHistogram, NUM_COMMAND_SYMBOLS);
-        PrefixCode distanceCode = PrefixCode.buildAndWrite(writer, distanceHistogram, NUM_DISTANCE_SYMBOLS);
+        PrefixCode[] commandCodes = new PrefixCode[commandSplit.numTypes];
+        for (int t = 0; t < commandCodes.length; t++) {
+            commandCodes[t] = PrefixCode.buildAndWrite(writer, commandHistograms[t], NUM_COMMAND_SYMBOLS);
+        }
+        PrefixCode[] distanceCodes = new PrefixCode[distanceSplit.numTypes];
+        for (int t = 0; t < distanceCodes.length; t++) {
+            distanceCodes[t] = PrefixCode.buildAndWrite(writer, distanceHistograms[t], NUM_DISTANCE_SYMBOLS);
+        }
 
         int position = start;
         for (int k = 0; k < numCommands; k++) {
             int symbol = commandSymbol[k];
-            commandCode.writeSymbol(writer, symbol);
+            commandBlocks.next(writer);
+            commandCodes[commandBlocks.type].writeSymbol(writer, symbol);
             int cell = symbol >>> 6;
             int insertCode = Tables.CELL_INSERT_BASE[cell] + ((symbol >>> 3) & 7);
             int copyCode = Tables.CELL_COPY_BASE[cell] + (symbol & 7);
@@ -631,19 +698,120 @@ final class StreamEncoder {
             writer.writeBits(Tables.COPY_LENGTH_EXTRA[copyCode], copyLength - Tables.COPY_LENGTH_BASE[copyCode]);
             for (int i = 0; i < commandInsert[k]; i++) {
                 int literal = buffer[position] & 0xFF;
+                literalBlocks.next(writer);
                 if (singleLiteralCode != null) {
                     singleLiteralCode.writeSymbol(writer, literal);
                 } else {
                     int context = LiteralContextModel.context(mode, byteAt(position - 1), byteAt(position - 2));
-                    literalCodes[contextMap[context]].writeSymbol(writer, literal);
+                    literalCodes[contextMap[(literalBlocks.type << 6) + context]].writeSymbol(writer, literal);
                 }
                 position++;
             }
             if (distanceSymbol[k] >= 0) {
-                distanceCode.writeSymbol(writer, distanceSymbol[k]);
+                distanceBlocks.next(writer);
+                distanceCodes[distanceBlocks.type].writeSymbol(writer, distanceSymbol[k]);
                 writer.writeBits(distanceExtraBits[k], distanceExtra[k]);
             }
             position += commandOutput[k];
+        }
+    }
+
+    /** The histogram of the symbols of each block type. */
+    private static int[][] typeHistograms(BlockSplitter split, int[] symbols, int alphabetSize) {
+        int[][] histograms = new int[split.numTypes][alphabetSize];
+        for (int i = 0; i < split.types.length; i++) {
+            histograms[split.types[i]][symbols[i]]++;
+        }
+        return histograms;
+    }
+
+    /** Writes the block types of one category: the header, and the block switches as symbols are coded. */
+    private static final class BlockSwitches {
+        private final int numTypes;
+        private int[] blockTypes;
+        private int[] blockLengths;
+        private int[] typeSymbols;
+        private PrefixCode typeCode;
+        private PrefixCode lengthCode;
+        private int block;
+        private int left;
+        /** The block type of the symbol being coded. */
+        int type;
+
+        BlockSwitches(BlockSplitter split) {
+            numTypes = split.numTypes;
+            if (numTypes < 2) {
+                return;
+            }
+            int[] types = split.types;
+            int numBlocks = 0;
+            blockTypes = new int[16];
+            blockLengths = new int[16];
+            for (int i = 0; i < types.length; ) {
+                int j = i + 1;
+                while (j < types.length && types[j] == types[i]) {
+                    j++;
+                }
+                if (numBlocks == blockTypes.length) {
+                    blockTypes = Arrays.copyOf(blockTypes, numBlocks * 2);
+                    blockLengths = Arrays.copyOf(blockLengths, numBlocks * 2);
+                }
+                blockTypes[numBlocks] = types[i];
+                blockLengths[numBlocks++] = j - i;
+                i = j;
+            }
+            blockTypes = Arrays.copyOf(blockTypes, numBlocks);
+            blockLengths = Arrays.copyOf(blockLengths, numBlocks);
+        }
+
+        /** Writes NBLTYPES and, with several types, the type and count codes and the first count. */
+        void writeHeader(BitWriter writer) {
+            writeVarLenUint8(writer, numTypes - 1);
+            if (numTypes < 2) {
+                return;
+            }
+            int[] typeHistogram = new int[numTypes + 2];
+            int[] lengthHistogram = new int[Tables.BLOCK_LENGTH_BASE.length];
+            typeSymbols = new int[blockTypes.length];
+            int lastType = 0;
+            int secondLastType = 1;
+            for (int b = 0; b < blockTypes.length; b++) {
+                lengthHistogram[lengthCode(Tables.BLOCK_LENGTH_BASE, blockLengths[b])]++;
+                if (b == 0) {
+                    continue; // The first block has type 0.
+                }
+                int t = blockTypes[b];
+                int symbol = t == lastType + 1 ? 1 : t == secondLastType ? 0 : t + 2;
+                typeSymbols[b] = symbol;
+                typeHistogram[symbol]++;
+                secondLastType = lastType;
+                lastType = t;
+            }
+            typeCode = PrefixCode.buildAndWrite(writer, typeHistogram, numTypes + 2);
+            lengthCode = PrefixCode.buildAndWrite(writer, lengthHistogram, lengthHistogram.length);
+            writeBlockLength(writer, blockLengths[0]);
+            left = blockLengths[0];
+        }
+
+        /** Called before coding each symbol; writes a block switch when a block ends. */
+        void next(BitWriter writer) {
+            if (numTypes < 2) {
+                return;
+            }
+            if (left == 0) {
+                block++;
+                typeCode.writeSymbol(writer, typeSymbols[block]);
+                writeBlockLength(writer, blockLengths[block]);
+                left = blockLengths[block];
+                type = blockTypes[block];
+            }
+            left--;
+        }
+
+        private void writeBlockLength(BitWriter writer, int length) {
+            int code = lengthCode(Tables.BLOCK_LENGTH_BASE, length);
+            lengthCode.writeSymbol(writer, code);
+            writer.writeBits(Tables.BLOCK_LENGTH_EXTRA[code], length - Tables.BLOCK_LENGTH_BASE[code]);
         }
     }
 
@@ -652,8 +820,14 @@ final class StreamEncoder {
         return i >= 0 ? buffer[i] & 0xFF : 0;
     }
 
-    /** Collects the literals of the current commands and picks how to code them. */
-    private LiteralContextModel chooseLiteralModel(int start) {
+    /** Block types of the literals, from the last {@link #chooseLiteralModel}. */
+    private BlockSplitter literalSplit;
+
+    /**
+     * Collects the literals of the current commands and picks how to code
+     * them; with {@code split}, also splits them into block types.
+     */
+    private LiteralContextModel chooseLiteralModel(int start, boolean split) {
         int count = 0;
         for (int k = 0; k < numCommands; k++) {
             count += commandInsert[k];
@@ -675,32 +849,131 @@ final class StreamEncoder {
             }
             position += commandOutput[k];
         }
+        literalSplit = BlockSplitter.single(count);
+        if (split) {
+            int[] symbols = new int[count];
+            for (int i = 0; i < count; i++) {
+                symbols[i] = literals[i] & 0xFF;
+            }
+            literalSplit = BlockSplitter.split(symbols, count, NUM_LITERAL_SYMBOLS, 544, 100, 70, 28.1,
+                    splitIterations);
+        }
         if (!contextModeling) {
             int[] histogram = new int[NUM_LITERAL_SYMBOLS];
             for (byte b : literals) {
                 histogram[b & 0xFF]++;
             }
-            return LiteralContextModel.single(histogram);
+            return LiteralContextModel.single(histogram, 1);
         }
-        return LiteralContextModel.choose(literals, previous1, previous2, count, maxLiteralClusters);
+        int[] types = literalSplit.numTypes > 1 ? literalSplit.types : null;
+        return LiteralContextModel.choose(literals, previous1, previous2, types, literalSplit.numTypes, count,
+                maxLiteralClusters);
     }
 
-    /** Writes the number of trees and a context map (RFC 7932 section 7.3), without run-length coding. */
+    /**
+     * Writes the number of trees and a context map (RFC 7932 section 7.3),
+     * with the combination of move-to-front and zero-run coding that gives
+     * the fewest bits.
+     */
     private static void writeContextMap(BitWriter writer, int[] map, int numTrees) {
         writeVarLenUint8(writer, numTrees - 1);
         if (numTrees < 2) {
             return;
         }
-        writer.writeBits(1, 0); // RLEMAX = 0
-        int[] histogram = new int[numTrees];
-        for (int v : map) {
-            histogram[v]++;
+        int[] transformed = moveToFront(map);
+        BitWriter best = null;
+        for (int useMtf = 0; useMtf < 2; useMtf++) {
+            int[] values = useMtf == 1 ? transformed : map;
+            int maxRun = 0;
+            for (int i = 0, run = 0; i < values.length; i++) {
+                run = values[i] == 0 ? run + 1 : 0;
+                maxRun = Math.max(maxRun, run);
+            }
+            int maxPrefix = maxRun > 0 ? Math.min(log2Floor(maxRun), 16) : 0;
+            for (int prefix = 0; prefix <= maxPrefix; prefix++) {
+                BitWriter candidate = new BitWriter(64);
+                writeContextMapValues(candidate, values, numTrees, prefix, useMtf == 1);
+                if (best == null || candidate.bitLength() < best.bitLength()) {
+                    best = candidate;
+                }
+            }
         }
-        PrefixCode code = PrefixCode.buildAndWrite(writer, histogram, numTrees);
-        for (int v : map) {
-            code.writeSymbol(writer, v);
+        writer.append(best);
+    }
+
+    private static void writeContextMapValues(BitWriter writer, int[] values, int numTrees, int runPrefix,
+                                              boolean mtf) {
+        // Symbols 1..runPrefix code runs of zeros; values v > 0 become v + runPrefix.
+        int[] symbols = new int[values.length];
+        int[] extra = new int[values.length];
+        int n = 0;
+        for (int i = 0; i < values.length; ) {
+            if (values[i] != 0 || runPrefix == 0) {
+                symbols[n++] = values[i] == 0 ? 0 : values[i] + runPrefix;
+                i++;
+                continue;
+            }
+            int run = 0;
+            while (i < values.length && values[i] == 0) {
+                run++;
+                i++;
+            }
+            while (run > 0) {
+                if (run < (2 << runPrefix)) {
+                    int prefix = log2Floor(run);
+                    extra[n] = run - (1 << prefix);
+                    symbols[n++] = prefix;
+                    run = 0;
+                } else {
+                    extra[n] = (1 << runPrefix) - 1;
+                    symbols[n++] = runPrefix;
+                    run -= (2 << runPrefix) - 1;
+                }
+            }
         }
-        writer.writeBits(1, 0); // no inverse move-to-front
+        if (runPrefix > 0) {
+            writer.writeBits(1, 1);
+            writer.writeBits(4, runPrefix - 1);
+        } else {
+            writer.writeBits(1, 0);
+        }
+        int alphabetSize = numTrees + runPrefix;
+        int[] histogram = new int[alphabetSize];
+        for (int i = 0; i < n; i++) {
+            histogram[symbols[i]]++;
+        }
+        PrefixCode code = PrefixCode.buildAndWrite(writer, histogram, alphabetSize);
+        for (int i = 0; i < n; i++) {
+            code.writeSymbol(writer, symbols[i]);
+            if (symbols[i] > 0 && symbols[i] <= runPrefix) {
+                writer.writeBits(symbols[i], extra[i]);
+            }
+        }
+        writer.writeBits(1, mtf ? 1 : 0);
+    }
+
+    /** The move-to-front transform, which the decoder inverts. */
+    private static int[] moveToFront(int[] values) {
+        int max = 0;
+        for (int v : values) {
+            max = Math.max(max, v);
+        }
+        int[] order = new int[max + 1];
+        for (int i = 0; i <= max; i++) {
+            order[i] = i;
+        }
+        int[] result = new int[values.length];
+        for (int i = 0; i < values.length; i++) {
+            int v = values[i];
+            int index = 0;
+            while (order[index] != v) {
+                index++;
+            }
+            result[i] = index;
+            System.arraycopy(order, 0, order, 1, index);
+            order[0] = v;
+        }
+        return result;
     }
 
     private static void writeVarLenUint8(BitWriter writer, int value) {
@@ -753,7 +1026,7 @@ final class StreamEncoder {
 
     private CostModel buildCostModel(int start) {
         CostModel model = new CostModel();
-        LiteralContextModel literalModel = chooseLiteralModel(start);
+        LiteralContextModel literalModel = chooseLiteralModel(start, false);
         model.mode = literalModel.mode;
         model.contextMap = literalModel.contextMap;
         model.literal = new float[literalModel.numClusters][NUM_LITERAL_SYMBOLS];

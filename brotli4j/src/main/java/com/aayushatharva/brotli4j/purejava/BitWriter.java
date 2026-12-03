@@ -75,6 +75,14 @@ final class BitWriter {
         length += count;
     }
 
+    /** Writes all bits written to {@code other}, which must have started empty. */
+    void append(BitWriter other) {
+        for (int i = 0; i < other.length; i++) {
+            writeBits(8, other.buffer[i] & 0xFF);
+        }
+        writeBits(other.bitCount, other.accumulator);
+    }
+
     long bitLength() {
         return length * 8L + bitCount;
     }

@@ -61,7 +61,8 @@ final class StreamDecoder {
     private int distRbIdx;
 
     // Per meta-block state.
-    private final int[] numBlockTypes = new int[3];
+    /** Block types of the current meta-block, per category (also read by tests). */
+    final int[] numBlockTypes = new int[3];
     private final int[] blockLength = new int[3];
     /** For each category: second-to-last and last block type. */
     private final int[] blockTypeRb = new int[6];
@@ -276,24 +277,46 @@ final class StreamDecoder {
                 byte[] window = ring;
                 int mask = window.length - 1;
                 int at = (int) pos;
-                if (numLiteralTrees == 1) {
-                    HuffmanCode code = literalCodes[0];
-                    for (int i = 0; i < insertLength; i++) {
-                        int literal = code.read(br);
-                        window[(at + i) & mask] = (byte) literal;
-                        p2 = p1;
-                        p1 = literal;
-                    }
-                } else {
-                    int mapOffset = literalType << 6;
-                    for (int i = 0; i < insertLength; i++) {
+                // The bit buffer is kept in locals, and prefix codes are
+                // decoded inline (as in HuffmanCode.read).
+                long bits = br.accumulator;
+                int available = br.bitCount;
+                int[] singleTable = numLiteralTrees == 1 ? literalCodes[0].table : null;
+                int mapOffset = literalType << 6;
+                for (int i = 0; i < insertLength; i++) {
+                    int[] table;
+                    if (singleTable != null) {
+                        table = singleTable;
+                    } else {
                         int context = contextLookup[contextOffset + p1] | contextLookup[contextOffset + 256 + p2];
-                        int literal = literalCodes[literalContextMap[mapOffset + context]].read(br);
-                        window[(at + i) & mask] = (byte) literal;
-                        p2 = p1;
-                        p1 = literal;
+                        table = literalCodes[literalContextMap[mapOffset + context]].table;
                     }
+                    if (available < HuffmanCode.MAX_LENGTH) {
+                        br.accumulator = bits;
+                        br.bitCount = available;
+                        br.fill(HuffmanCode.MAX_LENGTH);
+                        bits = br.accumulator;
+                        available = br.bitCount;
+                    }
+                    int entry = table[(int) bits & (HuffmanCode.ROOT_SIZE - 1)];
+                    int n = entry & 0xF;
+                    if (n > HuffmanCode.ROOT_BITS) {
+                        entry = table[(entry >>> 4)
+                                + ((int) (bits >>> HuffmanCode.ROOT_BITS) & ((1 << (n - HuffmanCode.ROOT_BITS)) - 1))];
+                        n = HuffmanCode.ROOT_BITS + (entry & 0xF);
+                    }
+                    if (n > available) {
+                        throw new IOException("Truncated brotli stream");
+                    }
+                    bits >>>= n;
+                    available -= n;
+                    int literal = entry >>> 4;
+                    window[(at + i) & mask] = (byte) literal;
+                    p2 = p1;
+                    p1 = literal;
                 }
+                br.accumulator = bits;
+                br.bitCount = available;
                 pos += insertLength;
                 insertLength = 0;
             }
@@ -349,8 +372,14 @@ final class StreamDecoder {
                 copy(distance, copyLength);
                 remaining -= copyLength;
             }
-            p1 = previousByte(1);
-            p2 = previousByte(2);
+            if (pos >= 2) {
+                int mask = ring.length - 1;
+                p1 = ring[(int) (pos - 1) & mask] & 0xFF;
+                p2 = ring[(int) (pos - 2) & mask] & 0xFF;
+            } else {
+                p1 = previousByte(1);
+                p2 = previousByte(2);
+            }
         }
     }
 
@@ -705,17 +734,29 @@ final class StreamDecoder {
 
     /** Copies {@code length} bytes from {@code distance} bytes back. */
     private void copy(int distance, int length) throws IOException {
+        byte[] r = ring;
+        int mask = r.length - 1;
+        int dst = (int) pos & mask;
+        int src = (int) (pos - distance) & mask;
+        if (length <= 16 && pos + length <= fastLimit && dst + length <= r.length && src + length <= r.length) {
+            // A short copy that does not wrap: the common case.
+            for (int i = 0; i < length; i++) {
+                r[dst + i] = r[src + i];
+            }
+            pos += length;
+            return;
+        }
         while (length > 0) {
             if (pos >= fastLimit) {
                 put(ring[(int) (pos - distance) & (ring.length - 1)]);
                 length--;
                 continue;
             }
-            int mask = ring.length - 1;
-            int dst = (int) pos & mask;
-            int src = (int) (pos - distance) & mask;
-            int n = (int) Math.min(Math.min(length, fastLimit - pos), Math.min(ring.length - dst, ring.length - src));
-            byte[] r = ring;
+            r = ring; // put() may have grown the ring buffer.
+            mask = r.length - 1;
+            dst = (int) pos & mask;
+            src = (int) (pos - distance) & mask;
+            int n = (int) Math.min(Math.min(length, fastLimit - pos), Math.min(r.length - dst, r.length - src));
             if (n < 16) {
                 for (int i = 0; i < n; i++) {
                     r[dst + i] = r[src + i];
