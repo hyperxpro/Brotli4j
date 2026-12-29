@@ -72,8 +72,14 @@ public class BrotliInputStream extends InputStream {
     }
 
     /**
-     * Enables decoding of large-window brotli streams. Must be called before
-     * the first read.
+     * Enables decoding of large-window brotli streams with windows up to 1 GiB.
+     * Must be called before the first read.
+     *
+     * <p>
+     * A tiny stream can make the decoder allocate the full 1 GiB before the
+     * first read returns. {@code maxOutputChunkSize} only limits each pull, not
+     * the window, so only use this for trusted input. Otherwise use
+     * {@link #enableLargeWindow(int)}.
      *
      * @throws IOException           if the native decoder rejects the parameter
      * @throws IllegalStateException if reading has started or the stream is closed
@@ -81,6 +87,22 @@ public class BrotliInputStream extends InputStream {
     @Local
     public void enableLargeWindow() throws IOException {
         decoder.enableLargeWindow();
+    }
+
+    /**
+     * Enables decoding of large-window brotli streams with windows up to
+     * {@code 1 << maxWindowBits} bytes. Must be called before the first read.
+     * Reading a stream that declares a larger window throws an
+     * {@link IOException} before the window is allocated.
+     *
+     * @param maxWindowBits base-2 logarithm of the largest accepted window, from 24 (16 MiB) to 30 (1 GiB)
+     * @throws IOException              if the native decoder rejects the parameter
+     * @throws IllegalArgumentException if {@code maxWindowBits} is out of range
+     * @throws IllegalStateException    if reading has started or the stream is closed
+     */
+    @Local
+    public void enableLargeWindow(int maxWindowBits) throws IOException {
+        decoder.enableLargeWindow(maxWindowBits);
     }
 
     public void enableEagerOutput() {

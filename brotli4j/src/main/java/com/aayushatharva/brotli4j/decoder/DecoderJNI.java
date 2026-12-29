@@ -39,11 +39,19 @@ public class DecoderJNI {
     }
 
     public static class Wrapper {
+        private static final int MIN_WINDOW_LIMIT_BITS = 24;
+        private static final int MAX_WINDOW_LIMIT_BITS = 30;
+        private static final int LARGE_WINDOW_MARKER = 0x11;
+        private static final int WINDOW_BITS_MASK = 0x3F;
+
         private final long[] context = new long[3];
         private final ByteBuffer inputBuffer;
         private final int maxOutputChunkSize;
         private Status lastStatus = Status.NEEDS_MORE_INPUT;
         private boolean fresh = true;
+        private int maxWindowBits = MAX_WINDOW_LIMIT_BITS;
+        private boolean windowChecked;
+        private boolean largeWindowMarkerSeen;
 
         public Wrapper(int inputBufferSize) throws IOException {
             this(inputBufferSize, 0);
@@ -54,10 +62,13 @@ public class DecoderJNI {
          * {@code maxOutputChunkSize} bytes. A zero-or-negative value disables
          * the cap (equivalent to the single-argument constructor).
          *
-         * <p>Use this to bound peak memory when streaming potentially-malicious
-         * compressed input: each pull returns a {@link ByteBuffer} whose
-         * {@code remaining()} is at most {@code maxOutputChunkSize}, with
-         * remaining decoded output served by subsequent pulls.
+         * <p>Each pull returns a {@link ByteBuffer} whose {@code remaining()} is
+         * at most {@code maxOutputChunkSize}, with remaining decoded output
+         * served by subsequent pulls. This bounds only the size of each pull, not
+         * the native decoder's memory, which includes a ring buffer as large as
+         * the window declared in the stream: up to 16 MiB by default, and up to
+         * 1 GiB with {@link #enableLargeWindow()}. Use
+         * {@link #enableLargeWindow(int)} to limit the window size.
          *
          * @param inputBufferSize     size of the decoder's input buffer
          * @param maxOutputChunkSize  per-pull output cap in bytes; {@code 0} for no cap
@@ -74,14 +85,41 @@ public class DecoderJNI {
         }
 
         /**
-         * Enables decoding of large-window brotli streams. Must be called
-         * before any input is pushed.
+         * Enables decoding of large-window brotli streams with windows up to
+         * 1 GiB. Must be called before any input is pushed.
+         *
+         * <p>A tiny stream can make the native decoder allocate the full 1 GiB
+         * before any output is pulled, so only use this for trusted input.
+         * Otherwise use {@link #enableLargeWindow(int)}.
          *
          * @throws IOException           if the native decoder rejects the parameter
          * @throws IllegalStateException if decoding has started or the decoder is destroyed
          */
         @Local
         public void enableLargeWindow() throws IOException {
+            enableLargeWindow(MAX_WINDOW_LIMIT_BITS);
+        }
+
+        /**
+         * Enables decoding of large-window brotli streams with windows up to
+         * {@code 1 << maxWindowBits} bytes. Must be called before any input is
+         * pushed.
+         *
+         * <p>A stream that declares a larger window puts the decoder in the
+         * {@link Status#ERROR} state before its window is allocated.
+         *
+         * @param maxWindowBits base-2 logarithm of the largest accepted window, from
+         *                      24 (16 MiB, the limit of regular streams) to 30 (1 GiB)
+         * @throws IOException              if the native decoder rejects the parameter
+         * @throws IllegalArgumentException if {@code maxWindowBits} is out of range
+         * @throws IllegalStateException    if decoding has started or the decoder is destroyed
+         */
+        @Local
+        public void enableLargeWindow(int maxWindowBits) throws IOException {
+            if (maxWindowBits < MIN_WINDOW_LIMIT_BITS || maxWindowBits > MAX_WINDOW_LIMIT_BITS) {
+                throw new IllegalArgumentException("maxWindowBits must be between "
+                        + MIN_WINDOW_LIMIT_BITS + " and " + MAX_WINDOW_LIMIT_BITS);
+            }
             if (context[0] == 0) {
                 throw new IllegalStateException("brotli decoder is already destroyed");
             }
@@ -91,6 +129,31 @@ public class DecoderJNI {
             if (!nativeEnableLargeWindow(context)) {
                 throw new IOException("failed to enable large-window brotli decoding");
             }
+            this.maxWindowBits = maxWindowBits;
+        }
+
+        /**
+         * Checks the window size declared in the stream header, which takes the
+         * first two bytes of a large-window stream. The native decoder allocates
+         * the window only after it has read both.
+         */
+        private boolean exceedsWindowLimit(int length) {
+            if (windowChecked || length == 0) {
+                return false;
+            }
+            int index = 0;
+            if (!largeWindowMarkerSeen) {
+                if ((inputBuffer.get(index++) & 0xFF) != LARGE_WINDOW_MARKER) {
+                    windowChecked = true;
+                    return false;
+                }
+                largeWindowMarkerSeen = true;
+            }
+            if (index == length) {
+                return false;
+            }
+            windowChecked = true;
+            return (inputBuffer.get(index) & WINDOW_BITS_MASK) > maxWindowBits;
         }
 
         public boolean attachDictionary(ByteBuffer dictionary) {
@@ -120,6 +183,10 @@ public class DecoderJNI {
                 throw new IllegalStateException("pushing input to decoder in OK state");
             }
             fresh = false;
+            if (exceedsWindowLimit(length)) {
+                lastStatus = Status.ERROR;
+                return;
+            }
             nativePush(context, length);
             parseStatus();
         }

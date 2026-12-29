@@ -61,7 +61,25 @@ public class BrotliDecoderChannel extends Decoder implements ReadableByteChannel
 
     @Override
     public void attachDictionary(ByteBuffer dictionary) throws IOException {
-        super.attachDictionary(dictionary);
+        synchronized (mutex) {
+            super.attachDictionary(dictionary);
+        }
+    }
+
+    @Local
+    @Override
+    public void enableLargeWindow() throws IOException {
+        synchronized (mutex) {
+            super.enableLargeWindow();
+        }
+    }
+
+    @Local
+    @Override
+    public void enableLargeWindow(int maxWindowBits) throws IOException {
+        synchronized (mutex) {
+            super.enableLargeWindow(maxWindowBits);
+        }
     }
 
     @Override

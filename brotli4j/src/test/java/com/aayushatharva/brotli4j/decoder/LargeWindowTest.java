@@ -20,6 +20,9 @@ import com.aayushatharva.brotli4j.Brotli4jLoader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import org.junit.jupiter.api.BeforeAll;
@@ -75,6 +78,72 @@ class LargeWindowTest {
                 while ((count = stream.read(buffer)) != -1) { output.write(buffer, 0, count); }
                 assertArrayEquals(expected(), output.toByteArray());
             }
+        }
+    }
+
+    @Test
+    void windowLimitRejectsLargerWindows() throws Exception {
+        byte[] window25 = hex(STREAMS[0]);
+        byte[] window30 = hex(STREAMS[1]);
+        assertEquals(DecoderJNI.Status.ERROR,
+            DirectDecompress.decompress(window25, 0, true, 24).getResultStatus());
+        assertEquals(DecoderJNI.Status.ERROR,
+            DirectDecompress.decompress(window30, 0, true, 29).getResultStatus());
+        assertArrayEquals(expected(), DirectDecompress.decompress(window25, 0, true, 25).getDecompressedData());
+        assertArrayEquals(expected(), DirectDecompress.decompress(window30, 0, true, 30).getDecompressedData());
+        for (int bufferSize : new int[]{1, 2, 64}) {
+            try (BrotliInputStream stream = new BrotliInputStream(new ByteArrayInputStream(window30), bufferSize)) {
+                stream.enableLargeWindow(25);
+                assertThrows(IOException.class, stream::read);
+            }
+            try (BrotliInputStream stream = new BrotliInputStream(new ByteArrayInputStream(window25), bufferSize)) {
+                stream.enableLargeWindow(25);
+                assertEquals('B', stream.read());
+            }
+        }
+    }
+
+    @Test
+    void windowLimitIsCheckedBeforeNativeDecoding() throws Exception {
+        DecoderJNI.Wrapper decoder = new DecoderJNI.Wrapper(1);
+        try {
+            decoder.enableLargeWindow(24);
+            decoder.getInputBuffer().put(0, (byte) 0x11);
+            decoder.push(1);
+            assertEquals(DecoderJNI.Status.NEEDS_MORE_INPUT, decoder.getStatus());
+            decoder.getInputBuffer().put(0, (byte) 0x5e);
+            decoder.push(1);
+            assertEquals(DecoderJNI.Status.ERROR, decoder.getStatus());
+            assertFalse(decoder.hasOutput());
+        } finally { decoder.destroy(); }
+    }
+
+    @Test
+    void windowLimitMustBeInRange() throws Exception {
+        for (int bits : new int[]{-1, 0, 23, 31}) {
+            assertThrows(IllegalArgumentException.class,
+                () -> DirectDecompress.decompress(hex(STREAMS[0]), 0, true, bits));
+        }
+    }
+
+    @Test
+    void channelConfigurationIsSafeAgainstConcurrentClose() throws Exception {
+        ByteBuffer dictionary = ByteBuffer.allocateDirect(64);
+        for (int i = 0; i < 2000; i++) {
+            BrotliDecoderChannel channel = new BrotliDecoderChannel(
+                Channels.newChannel(new ByteArrayInputStream(hex(STREAMS[0]))));
+            Thread closer = new Thread(() -> {
+                try { channel.close(); } catch (IOException e) { throw new UncheckedIOException(e); }
+            });
+            closer.start();
+            try {
+                channel.enableLargeWindow(25);
+                channel.attachDictionary(dictionary);
+            } catch (IllegalStateException expected) { /* The channel was closed first. */ }
+            closer.join();
+            assertFalse(channel.isOpen());
+            assertThrows(IllegalStateException.class, channel::enableLargeWindow);
+            assertThrows(IllegalStateException.class, () -> channel.attachDictionary(dictionary));
         }
     }
 
