@@ -1,0 +1,22 @@
+; Brotli4j-specific C exports used by the Java FFM bindings.
+; JNI entry points are exported separately through JNIEXPORT.
+EXPORTS
+    brotli4j_BrotliGetDictionary
+    brotli4j_BrotliSetDictionaryData
+    brotli4j_BrotliDecoderCreateInstance
+    brotli4j_BrotliDecoderDestroyInstance
+    brotli4j_BrotliDecoderDecompressStream
+    brotli4j_BrotliDecoderHasMoreOutput
+    brotli4j_BrotliDecoderTakeOutput
+    brotli4j_BrotliDecoderIsFinished
+    brotli4j_BrotliDecoderAttachDictionary
+    brotli4j_BrotliEncoderCreateInstance
+    brotli4j_BrotliEncoderDestroyInstance
+    brotli4j_BrotliEncoderSetParameter
+    brotli4j_BrotliEncoderCompressStream
+    brotli4j_BrotliEncoderHasMoreOutput
+    brotli4j_BrotliEncoderIsFinished
+    brotli4j_BrotliEncoderTakeOutput
+    brotli4j_BrotliEncoderPrepareDictionary
+    brotli4j_BrotliEncoderDestroyPreparedDictionary
+    brotli4j_BrotliEncoderAttachPreparedDictionary

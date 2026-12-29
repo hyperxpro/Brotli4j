@@ -72,9 +72,22 @@ add_library (brotli ${LIB_TYPE}
 				"brotli/enc/static_init.c"
 				"brotli/enc/utf8_util.c"
 				"brotli/tools/brotli.c"
+                "natives/src/main/cpp/brotli4j_ffm.c"
                 		"natives/src/main/cpp/common_jni.cc"
                 		"natives/src/main/cpp/decoder_jni.cc"
                 		"natives/src/main/cpp/encoder_jni.cc"
                 )
+
+# Only JNI and Brotli4j-specific FFM entry points are public. In particular,
+# calls inside the library must not be interposed by another Brotli build.
+if(WIN32)
+    target_sources(brotli PRIVATE "natives/src/main/cpp/brotli.def")
+else()
+    set_target_properties(brotli PROPERTIES
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES
+    )
+endif()
 
 SET_TARGET_PROPERTIES (brotli PROPERTIES LINKER_LANGUAGE CXX)
