@@ -169,7 +169,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -209,7 +209,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -243,7 +243,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -278,7 +278,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -313,7 +313,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -353,7 +353,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -387,7 +387,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -422,7 +422,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -462,7 +462,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -496,7 +496,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -535,7 +535,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -570,7 +570,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -614,7 +614,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -649,7 +649,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.2.1
         name: Run commands
         id: runcmd
         with:
@@ -806,7 +806,7 @@ jobs:
       - name: Remove old Maven Settings
         run: rm -f /home/runner/.m2/settings.xml
       - name: Maven Settings
-        uses: s4u/maven-settings-action@v4.0.0
+        uses: s4u/maven-settings-action@v4.1.0
         with:
           servers: |
             [{
