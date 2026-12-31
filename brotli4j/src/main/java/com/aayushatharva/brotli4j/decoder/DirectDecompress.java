@@ -64,6 +64,42 @@ public final class DirectDecompress {
     }
 
     /**
+     * Decodes the given data with an output cap, optionally accepting
+     * large-window brotli streams with windows up to 1 GiB. Only enable
+     * {@code largeWindow} for trusted input: {@code maxOutputSize} does not
+     * limit the memory allocated for the window.
+     *
+     * @param compressedData compressed data
+     * @param maxOutputSize  cap on total decompressed bytes; {@code 0} for no cap
+     * @param largeWindow    {@code true} to accept large-window streams
+     * @return {@link DirectDecompress} instance
+     * @throws IOException If an error occurs during decoding, or output exceeds {@code maxOutputSize}
+     * @see Decoder#decompress(byte[], int, boolean)
+     */
+    public static DirectDecompress decompress(byte[] compressedData, int maxOutputSize, boolean largeWindow) throws IOException {
+        return Decoder.decompress(compressedData, maxOutputSize, largeWindow);
+    }
+
+    /**
+     * Decodes the given data with an output cap, optionally accepting
+     * large-window brotli streams with a limited window size.
+     *
+     * @param compressedData compressed data
+     * @param maxOutputSize  cap on total decompressed bytes; {@code 0} for no cap
+     * @param largeWindow    {@code true} to accept large-window streams
+     * @param maxWindowBits  base-2 logarithm of the largest accepted window, from 24 (16 MiB)
+     *                       to 30 (1 GiB); ignored if {@code largeWindow} is {@code false}
+     * @return {@link DirectDecompress} instance
+     * @throws IOException              If an error occurs during decoding, or output exceeds {@code maxOutputSize}
+     * @throws IllegalArgumentException If {@code largeWindow} is set and {@code maxWindowBits} is out of range
+     * @see Decoder#decompress(byte[], int, boolean, int)
+     */
+    public static DirectDecompress decompress(byte[] compressedData, int maxOutputSize, boolean largeWindow,
+                                              int maxWindowBits) throws IOException {
+        return Decoder.decompress(compressedData, maxOutputSize, largeWindow, maxWindowBits);
+    }
+
+    /**
      * Get the result of decompression.
      *
      * @return {@link DecoderJNI.Status}

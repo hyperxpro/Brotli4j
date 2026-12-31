@@ -83,10 +83,59 @@ public class Decoder implements AutoCloseable {
      */
     @Local
     public static DirectDecompress decompress(byte[] data, int maxOutputSize) throws IOException {
+        return decompress(data, maxOutputSize, false);
+    }
+
+    /**
+     * Decodes the given data buffer with an output cap, optionally accepting
+     * large-window brotli streams.
+     *
+     * <p>
+     * Large-window streams (RFC 9841 / RFC 7932 extension) may use windows up to
+     * 1 GiB and are rejected by default. Only enable this for trusted input: a
+     * tiny stream can make the decoder allocate the full 1 GiB, and
+     * {@code maxOutputSize} does not prevent that. For untrusted input use
+     * {@link #decompress(byte[], int, boolean, int)}.
+     *
+     * @param data          byte array of data to be decoded
+     * @param maxOutputSize cap on total decompressed bytes; {@code 0} for no cap
+     * @param largeWindow   {@code true} to accept large-window streams
+     * @return {@link DirectDecompress} instance
+     * @throws IOException If an error occurs during decoding, or output exceeds {@code maxOutputSize}
+     */
+    @Local
+    public static DirectDecompress decompress(byte[] data, int maxOutputSize, boolean largeWindow) throws IOException {
+        return decompress(data, maxOutputSize, largeWindow, 30);
+    }
+
+    /**
+     * Decodes the given data buffer with an output cap, optionally accepting
+     * large-window brotli streams with a limited window size.
+     *
+     * <p>
+     * A stream that declares a window larger than {@code 1 << maxWindowBits}
+     * bytes is rejected with {@link DecoderJNI.Status#ERROR} before its window
+     * is allocated.
+     *
+     * @param data          byte array of data to be decoded
+     * @param maxOutputSize cap on total decompressed bytes; {@code 0} for no cap
+     * @param largeWindow   {@code true} to accept large-window streams
+     * @param maxWindowBits base-2 logarithm of the largest accepted window, from 24 (16 MiB)
+     *                      to 30 (1 GiB); ignored if {@code largeWindow} is {@code false}
+     * @return {@link DirectDecompress} instance
+     * @throws IOException              If an error occurs during decoding, or output exceeds {@code maxOutputSize}
+     * @throws IllegalArgumentException If {@code largeWindow} is set and {@code maxWindowBits} is out of range
+     */
+    @Local
+    public static DirectDecompress decompress(byte[] data, int maxOutputSize, boolean largeWindow, int maxWindowBits)
+            throws IOException {
         DecoderJNI.Wrapper decoder = new DecoderJNI.Wrapper(data.length);
         ArrayList<byte[]> output = new ArrayList<>();
         int totalOutputSize = 0;
         try {
+            if (largeWindow) {
+                decoder.enableLargeWindow(maxWindowBits);
+            }
             decoder.getInputBuffer().put(data);
             decoder.push(data.length);
             while (decoder.getStatus() != DecoderJNI.Status.DONE) {
@@ -135,6 +184,39 @@ public class Decoder implements AutoCloseable {
             offset += chunk.length;
         }
         return new DirectDecompress(decoder.getStatus(), result, null);
+    }
+
+    /**
+     * Enables decoding of large-window brotli streams with windows up to 1 GiB.
+     * Must be called before any data is read.
+     *
+     * <p>
+     * A tiny stream can make the decoder allocate the full 1 GiB, whatever the
+     * per-pull output cap, so only use this for trusted input. Otherwise use
+     * {@link #enableLargeWindow(int)}.
+     *
+     * @throws IOException           if the native decoder rejects the parameter
+     * @throws IllegalStateException if decoding has started or the decoder is closed
+     */
+    @Local
+    public void enableLargeWindow() throws IOException {
+        decoder.enableLargeWindow();
+    }
+
+    /**
+     * Enables decoding of large-window brotli streams with windows up to
+     * {@code 1 << maxWindowBits} bytes. Must be called before any data is read.
+     * Streams that declare a larger window fail as corrupted input before the
+     * window is allocated.
+     *
+     * @param maxWindowBits base-2 logarithm of the largest accepted window, from 24 (16 MiB) to 30 (1 GiB)
+     * @throws IOException              if the native decoder rejects the parameter
+     * @throws IllegalArgumentException if {@code maxWindowBits} is out of range
+     * @throws IllegalStateException    if decoding has started or the decoder is closed
+     */
+    @Local
+    public void enableLargeWindow(int maxWindowBits) throws IOException {
+        decoder.enableLargeWindow(maxWindowBits);
     }
 
     @Upstream

@@ -28,6 +28,9 @@ static const JNINativeMethod kDecoderMethods[] = {
     {"nativeDestroy", "([J)V",
      reinterpret_cast<void*>(
          Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeDestroy)},
+    {"nativeEnableLargeWindow", "([J)Z",
+     reinterpret_cast<void*>(
+         Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeEnableLargeWindow)},
     {"nativeAttachDictionary", "([JLjava/nio/ByteBuffer;)Z",
      reinterpret_cast<void*>(
          Java_com_aayushatharva_brotli4j_decoder_DecoderJNI_nativeAttachDictionary)}};
