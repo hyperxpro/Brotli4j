@@ -134,8 +134,9 @@ final class StreamEncoder {
         this.optimalNice = quality >= 11 ? 258 : 96;
         // The cost-based parser searches the whole window; the greedy parser does not search deep enough to need it.
         int prevSize = Math.min(1 << windowBits, costBasedParsing ? MAX_OPTIMAL_PREV_SIZE : MAX_PREV_SIZE);
-        if (expectedInputSize >= 0) {
-            prevSize = Math.min(prevSize, Math.max(1 << 10, Integer.highestOneBit(Math.max(1, expectedInputSize)) << 1));
+        // Only sizes below prevSize can lower it; doubling a size of 1 GiB or more would overflow.
+        if (expectedInputSize >= 0 && expectedInputSize < prevSize) {
+            prevSize = Math.min(prevSize, Math.max(1 << 10, Integer.highestOneBit(expectedInputSize) << 1));
         }
         this.prev = new int[prevSize];
         this.prevMask = prevSize - 1;

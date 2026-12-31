@@ -97,8 +97,10 @@ public final class PureJavaEncoder {
     /**
      * Compresses {@code in} to {@code out}. Neither stream is closed.
      *
-     * <p>Input is encoded in blocks of 1 MiB, and memory use is about
-     * {@code 2^lgwin} bytes plus 5 MiB.
+     * <p>Input is encoded in blocks of 1 MiB. Between blocks, the encoder
+     * keeps about {@code 2^lgwin} bytes plus 8 MiB up to quality 9, and about
+     * {@code 9 * 2^lgwin} bytes plus 8 MiB at quality 10 and 11 (44 MiB with
+     * the default window). It needs more while it encodes a block.
      *
      * @param in      data to compress
      * @param out     receives the brotli stream
