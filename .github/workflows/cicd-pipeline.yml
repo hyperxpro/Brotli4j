@@ -91,7 +91,7 @@ jobs:
             -v "${HOME}/.m2:/root/.m2" \
             -w /code \
             "$IMAGE" \
-            mvn -B --show-version -ntp clean package --file pom.xml
+            ./mvnw -B --show-version -ntp clean package --file pom.xml
       - name: Upload the build
         uses: actions/upload-artifact@v7
         with:
@@ -113,7 +113,7 @@ jobs:
             -v "${HOME}/.m2:/root/.m2" \
             -w /code \
             "$IMAGE" \
-            mvn -B --show-version -ntp clean package --file pom.xml
+            ./mvnw -B --show-version -ntp clean package --file pom.xml
 
   Linux-x86_64-Build-JDK17:
     runs-on: ubuntu-latest
@@ -130,7 +130,7 @@ jobs:
             -v "${HOME}/.m2:/root/.m2" \
             -w /code \
             "$IMAGE" \
-            mvn -B --show-version -ntp clean package --file pom.xml
+            ./mvnw -B --show-version -ntp clean package --file pom.xml
 
   Linux-x86_64-Build-JDK21:
     runs-on: ubuntu-latest
@@ -147,7 +147,7 @@ jobs:
             -v "${HOME}/.m2:/root/.m2" \
             -w /code \
             "$IMAGE" \
-            mvn -B --show-version -ntp clean package --file pom.xml
+            ./mvnw -B --show-version -ntp clean package --file pom.xml
 
   Linux-Aarch64-Build-JDK8:
     runs-on: ubuntu-latest
