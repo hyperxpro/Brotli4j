@@ -644,9 +644,9 @@ public class Example {
 ### Pure Java encoder and decoder:
 
 `PureJavaEncoder` and `PureJavaDecoder` compress and decompress brotli without JNI, so they need no native library and
-work on any platform that runs Java 8+. They are slower than the native implementation. The encoder is deliberately
-simpler than the native one (for example, no block splitting), so at the highest qualities its output is somewhat
-larger than that of the native encoder.
+work on any platform that runs Java 8+. They are slower than the native implementation. At quality 10 and 11 the encoder
+uses cost-based parsing and block splitting, which makes it much slower than at quality 9 and below. At the highest
+qualities its output is still somewhat larger than that of the native encoder.
 
 ```java
 import com.aayushatharva.brotli4j.purejava.PureJavaBrotliInputStream;
